@@ -4,20 +4,18 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import RAPIER from '@dimforge/rapier3d-compat';
 import {
   createStaticFloor,
+  getPlacementPoint,
   spawnCrate,
   syncEntities,
   type PhysicsEntity,
 } from './world';
 
 async function bootstrap(): Promise<void> {
-  // 1. Обов'язкова ініціалізація WASM-модуля Rapier
   await RAPIER.init();
 
-  // 2. Створення фізичного світу з гравітацією вниз по осі Y
   const gravity = new RAPIER.Vector3(0, -9.81, 0);
   const world = new RAPIER.World(gravity);
 
-  // 3. Сцена, камера, рендерер
   const scene = new THREE.Scene();
   scene.background = new THREE.Color(0x11131a);
 
@@ -39,7 +37,6 @@ async function bootstrap(): Promise<void> {
   controls.target.set(0, 0.5, 0);
   controls.update();
 
-  // 4. Освітлення та сітка для орієнтації в просторі
   const ambientLight = new THREE.AmbientLight(0xffffff, 0.5);
   scene.add(ambientLight);
 
@@ -53,8 +50,9 @@ async function bootstrap(): Promise<void> {
   gridHelper.position.y = 0.002;
   scene.add(gridHelper);
 
-  // 5. Підлога та тестові ящики (Крок 1)
-  createStaticFloor(world, RAPIER, scene);
+  // Підлога + список об'єктів, на які можна ставити нові ящики
+  const floorMesh = createStaticFloor(world, RAPIER, scene);
+  const placementTargets: THREE.Object3D[] = [floorMesh];
 
   const entities: PhysicsEntity[] = [
     spawnCrate(world, RAPIER, scene, 'crate-1', 0, 3, 0),
@@ -62,14 +60,62 @@ async function bootstrap(): Promise<void> {
     spawnCrate(world, RAPIER, scene, 'crate-3', -2, 0.6, 1),
   ];
 
-  // 6. Адаптація під зміну розміру вікна
+  for (const entity of entities) {
+    placementTargets.push(entity.mesh);
+  }
+
+  // Raycaster та координати курсора в NDC (-1..1)
+  const raycaster = new THREE.Raycaster();
+  const pointer = new THREE.Vector2();
+  let downX = 0;
+  let downY = 0;
+  let crateCounter = entities.length + 1;
+
+  function updatePointer(clientX: number, clientY: number): void {
+    const rect = renderer.domElement.getBoundingClientRect();
+    pointer.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+    pointer.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+  }
+
+  renderer.domElement.addEventListener('pointerdown', (event) => {
+    if (event.button !== 0) return;
+    downX = event.clientX;
+    downY = event.clientY;
+  });
+
+  renderer.domElement.addEventListener('pointerup', (event) => {
+    if (event.button !== 0) return;
+
+    const movedDistance = Math.hypot(event.clientX - downX, event.clientY - downY);
+    // Якщо курсор змістився більше ніж на 5px — це було обертання камери, а не клік
+    if (movedDistance > 5) return;
+
+    updatePointer(event.clientX, event.clientY);
+    const point = getPlacementPoint(raycaster, pointer, camera, placementTargets);
+    if (!point) return;
+
+    const halfExtent = 0.5;
+    const newCrate = spawnCrate(
+      world,
+      RAPIER,
+      scene,
+      `crate-${crateCounter++}`,
+      point.x,
+      point.y + halfExtent + 0.05,
+      point.z,
+      halfExtent
+    );
+
+    entities.push(newCrate);
+    placementTargets.push(newCrate.mesh);
+  });
+
   window.addEventListener('resize', () => {
     camera.aspect = window.innerWidth / window.innerHeight;
     camera.updateProjectionMatrix();
     renderer.setSize(window.innerWidth, window.innerHeight);
   });
 
-  // 7. Головний цикл
   function animate(): void {
     requestAnimationFrame(animate);
 

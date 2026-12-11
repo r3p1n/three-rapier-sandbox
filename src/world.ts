@@ -12,7 +12,7 @@ export function createStaticFloor(
   rapier: typeof RAPIER,
   scene: THREE.Scene,
   size = 40
-): void {
+): THREE.Mesh {
   const halfSize = size / 2;
   const thickness = 1;
 
@@ -28,6 +28,8 @@ export function createStaticFloor(
   mesh.position.set(0, -thickness / 2, 0);
   mesh.receiveShadow = true;
   scene.add(mesh);
+
+  return mesh;
 }
 
 export function spawnCrate(
@@ -72,4 +74,20 @@ export function syncEntities(entities: PhysicsEntity[]): void {
     entity.mesh.position.set(pos.x, pos.y, pos.z);
     entity.mesh.quaternion.set(rot.x, rot.y, rot.z, rot.w);
   }
+}
+
+export function getPlacementPoint(
+  raycaster: THREE.Raycaster,
+  pointer: THREE.Vector2,
+  camera: THREE.Camera,
+  targets: THREE.Object3D[]
+): THREE.Vector3 | null {
+  raycaster.setFromCamera(pointer, camera);
+  const hits = raycaster.intersectObjects(targets, false);
+
+  if (hits.length === 0) {
+    return null;
+  }
+
+  return hits[0].point.clone();
 }
