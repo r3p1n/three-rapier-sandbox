@@ -5,7 +5,11 @@ import RAPIER from '@dimforge/rapier3d-compat';
 import {
   createGhostCrate,
   createStaticFloor,
+  findHoveredEntity,
   getPlacementPoint,
+  pushEntity,
+  removeEntity,
+  setEntityHighlighted,
   spawnCrate,
   syncEntities,
   type PhysicsEntity,
@@ -51,7 +55,6 @@ async function bootstrap(): Promise<void> {
   gridHelper.position.y = 0.002;
   scene.add(gridHelper);
 
-  // Підлога + список об'єктів, на які можна ставити нові ящики
   const floorMesh = createStaticFloor(world, RAPIER, scene);
   const placementTargets: THREE.Object3D[] = [floorMesh];
 
@@ -65,9 +68,12 @@ async function bootstrap(): Promise<void> {
     placementTargets.push(entity.mesh);
   }
 
-  // Raycaster та координати курсора в NDC (-1..1)
+  const halfExtent = 0.5;
+  const ghostMesh = createGhostCrate(scene, halfExtent);
+
   const raycaster = new THREE.Raycaster();
   const pointer = new THREE.Vector2();
+  let hoveredEntity: PhysicsEntity | null = null;
   let downX = 0;
   let downY = 0;
   let crateCounter = entities.length + 1;
@@ -77,6 +83,36 @@ async function bootstrap(): Promise<void> {
     pointer.x = ((clientX - rect.left) / rect.width) * 2 - 1;
     pointer.y = -((clientY - rect.top) / rect.height) * 2 + 1;
   }
+
+  function updateHoverState(shiftPressed: boolean): void {
+    const nextHovered = findHoveredEntity(raycaster, pointer, camera, entities);
+
+    if (nextHovered !== hoveredEntity) {
+      setEntityHighlighted(hoveredEntity, false);
+      hoveredEntity = nextHovered;
+      setEntityHighlighted(hoveredEntity, true);
+    }
+
+    // У режимі Shift + клік по об'єкту або коли курсор на ящику — ховаємо ghost прев'ю
+    if (hoveredEntity && shiftPressed) {
+      ghostMesh.visible = false;
+      return;
+    }
+
+    const point = getPlacementPoint(raycaster, pointer, camera, placementTargets);
+    if (!point) {
+      ghostMesh.visible = false;
+      return;
+    }
+
+    ghostMesh.position.set(point.x, point.y + halfExtent, point.z);
+    ghostMesh.visible = true;
+  }
+
+  renderer.domElement.addEventListener('pointermove', (event) => {
+    updatePointer(event.clientX, event.clientY);
+    updateHoverState(event.shiftKey);
+  });
 
   renderer.domElement.addEventListener('pointerdown', (event) => {
     if (event.button !== 0) return;
@@ -88,14 +124,18 @@ async function bootstrap(): Promise<void> {
     if (event.button !== 0) return;
 
     const movedDistance = Math.hypot(event.clientX - downX, event.clientY - downY);
-    // Якщо курсор змістився більше ніж на 5px — це було обертання камери, а не клік
     if (movedDistance > 5) return;
 
     updatePointer(event.clientX, event.clientY);
+
+    if (event.shiftKey && hoveredEntity) {
+      pushEntity(hoveredEntity, 1.5, 5.0, -1.0);
+      return;
+    }
+
     const point = getPlacementPoint(raycaster, pointer, camera, placementTargets);
     if (!point) return;
 
-    const halfExtent = 0.5;
     const newCrate = spawnCrate(
       world,
       RAPIER,
@@ -111,20 +151,22 @@ async function bootstrap(): Promise<void> {
     placementTargets.push(newCrate.mesh);
   });
 
-  const halfExtent = 0.5;
-  const ghostMesh = createGhostCrate(scene, halfExtent);
+  window.addEventListener('keydown', (event) => {
+    if (!hoveredEntity) return;
 
-  renderer.domElement.addEventListener('pointermove', (event) => {
-    updatePointer(event.clientX, event.clientY);
-    const point = getPlacementPoint(raycaster, pointer, camera, placementTargets);
+    const isDeleteKey =
+      event.key === 'Delete' ||
+      event.key === 'Backspace' ||
+      event.key.toLowerCase() === 'x';
 
-    if (!point) {
-      ghostMesh.visible = false;
-      return;
-    }
+    if (!isDeleteKey) return;
 
-    ghostMesh.position.set(point.x, point.y + halfExtent, point.z);
-    ghostMesh.visible = true;
+    event.preventDefault();
+    const targetToRemove = hoveredEntity;
+    hoveredEntity = null;
+
+    removeEntity(world, scene, targetToRemove, entities, placementTargets);
+    updateHoverState(event.shiftKey);
   });
 
   window.addEventListener('resize', () => {

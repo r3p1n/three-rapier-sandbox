@@ -109,3 +109,79 @@ export function createGhostCrate(
   scene.add(mesh);
   return mesh;
 }
+
+export function findHoveredEntity(
+  raycaster: THREE.Raycaster,
+  pointer: THREE.Vector2,
+  camera: THREE.Camera,
+  entities: PhysicsEntity[]
+): PhysicsEntity | null {
+  raycaster.setFromCamera(pointer, camera);
+  const meshes = entities.map((item) => item.mesh);
+  const hits = raycaster.intersectObjects(meshes, false);
+
+  if (hits.length === 0) {
+    return null;
+  }
+
+  const hitMesh = hits[0].object;
+  return entities.find((item) => item.mesh === hitMesh) ?? null;
+}
+
+export function setEntityHighlighted(
+  entity: PhysicsEntity | null,
+  highlighted: boolean
+): void {
+  if (!entity) return;
+
+  const material = entity.mesh.material;
+  if (material instanceof THREE.MeshStandardMaterial) {
+    material.emissive.setHex(highlighted ? 0x2b59c3 : 0x000000);
+    material.emissiveIntensity = highlighted ? 0.55 : 0;
+  }
+}
+
+export function pushEntity(
+  entity: PhysicsEntity,
+  impulseX = 0,
+  impulseY = 4.5,
+  impulseZ = 0
+): void {
+  entity.body.wakeUp();
+  entity.body.applyImpulse({ x: impulseX, y: impulseY, z: impulseZ }, true);
+}
+
+export function removeEntity(
+  world: RAPIER.World,
+  scene: THREE.Scene,
+  entity: PhysicsEntity,
+  entities: PhysicsEntity[],
+  placementTargets: THREE.Object3D[]
+): void {
+  // 1. Видаляємо фізичне тіло (і його коллайдери) зі світу Rapier
+  if (world.bodies.contains(entity.body.handle)) {
+    world.removeRigidBody(entity.body);
+  }
+
+  // 2. Видаляємо меш зі сцени та звільняємо GPU-ресурси
+  scene.remove(entity.mesh);
+  entity.mesh.geometry.dispose();
+  if (Array.isArray(entity.mesh.material)) {
+    for (const mat of entity.mesh.material) {
+      mat.dispose();
+    }
+  } else {
+    entity.mesh.material.dispose();
+  }
+
+  // 3. Прибираємо з масивів стану
+  const entityIndex = entities.indexOf(entity);
+  if (entityIndex !== -1) {
+    entities.splice(entityIndex, 1);
+  }
+
+  const targetIndex = placementTargets.indexOf(entity.mesh);
+  if (targetIndex !== -1) {
+    placementTargets.splice(targetIndex, 1);
+  }
+}
