@@ -91,3 +91,21 @@ export function getPlacementPoint(
 
   return hits[0].point.clone();
 }
+
+export function createGhostCrate(
+  scene: THREE.Scene,
+  halfExtent = 0.5
+): THREE.Mesh {
+  const mesh = new THREE.Mesh(
+    new THREE.BoxGeometry(halfExtent * 2, halfExtent * 2, halfExtent * 2),
+    new THREE.MeshStandardMaterial({
+      color: 0x90e0ef,
+      transparent: true,
+      opacity: 0.35,
+      depthWrite: false,
+    })
+  );
+  mesh.visible = false;
+  scene.add(mesh);
+  return mesh;
+}

@@ -3,6 +3,7 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import RAPIER from '@dimforge/rapier3d-compat';
 import {
+  createGhostCrate,
   createStaticFloor,
   getPlacementPoint,
   spawnCrate,
@@ -108,6 +109,22 @@ async function bootstrap(): Promise<void> {
 
     entities.push(newCrate);
     placementTargets.push(newCrate.mesh);
+  });
+
+  const halfExtent = 0.5;
+  const ghostMesh = createGhostCrate(scene, halfExtent);
+
+  renderer.domElement.addEventListener('pointermove', (event) => {
+    updatePointer(event.clientX, event.clientY);
+    const point = getPlacementPoint(raycaster, pointer, camera, placementTargets);
+
+    if (!point) {
+      ghostMesh.visible = false;
+      return;
+    }
+
+    ghostMesh.position.set(point.x, point.y + halfExtent, point.z);
+    ghostMesh.visible = true;
   });
 
   window.addEventListener('resize', () => {
