@@ -4,6 +4,7 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import RAPIER from '@dimforge/rapier3d-compat';
 import {
   createGhostCrate,
+  createPlatform,
   createStaticFloor,
   createSwitch,
   createTriggerZone,
@@ -62,15 +63,7 @@ async function bootstrap(): Promise<void> {
   const floorMesh = createStaticFloor(world, RAPIER, scene);
   const placementTargets: THREE.Object3D[] = [floorMesh];
 
-  const entities: PhysicsEntity[] = [
-    spawnCrate(world, RAPIER, scene, 'crate-1', 0, 3, 0),
-    spawnCrate(world, RAPIER, scene, 'crate-2', 0.35, 5.5, 0.2),
-    spawnCrate(world, RAPIER, scene, 'crate-3', -2, 0.6, 1),
-  ];
-
-  for (const entity of entities) {
-    placementTargets.push(entity.mesh);
-  }
+  const entities: PhysicsEntity[] = [];
 
   const pulseSwitch = createSwitch(
     world,
@@ -89,15 +82,7 @@ async function bootstrap(): Promise<void> {
   );
   placementTargets.push(pulseSwitch.mesh);
 
-  const interactables: Interactable[] = [
-    pulseSwitch,
-    ...entities.map((entity): Interactable => ({
-      id: entity.id,
-      mesh: entity.mesh,
-      setHighlighted: (highlighted) => setEntityHighlighted(entity, highlighted),
-      onInteract: () => pushEntity(entity, 1.5, 5.0, -1.0),
-    })),
-  ];
+  const interactables: Interactable[] = [pulseSwitch];
 
   const triggerZone = createTriggerZone(
     world,
@@ -109,8 +94,35 @@ async function bootstrap(): Promise<void> {
     -1.5
   );
 
+  const liftPlatform = createPlatform(
+    world,
+    RAPIER,
+    scene,
+    'platform-1',
+    0,
+    -2.5
+  );
+  placementTargets.push(liftPlatform.mesh);
+
   const halfExtent = 0.5;
   const ghostMesh = createGhostCrate(scene, halfExtent);
+
+  const hudEl = document.createElement('div');
+  hudEl.style.position = 'fixed';
+  hudEl.style.top = '12px';
+  hudEl.style.left = '12px';
+  hudEl.style.padding = '10px 14px';
+  hudEl.style.borderRadius = '8px';
+  hudEl.style.background = 'rgba(17, 19, 26, 0.78)';
+  hudEl.style.color = '#f1f5f9';
+  hudEl.style.fontFamily = 'monospace';
+  hudEl.style.fontSize = '13px';
+  hudEl.style.lineHeight = '1.5';
+  hudEl.style.pointerEvents = 'none';
+  hudEl.style.border = '1px solid rgba(255, 255, 255, 0.12)';
+  document.body.appendChild(hudEl);
+
+  let lastHudText = '';
 
   const raycaster = new THREE.Raycaster();
   const pointer = new THREE.Vector2();
@@ -118,7 +130,67 @@ async function bootstrap(): Promise<void> {
   let hoveredEntity: PhysicsEntity | null = null;
   let downX = 0;
   let downY = 0;
-  let crateCounter = entities.length + 1;
+  let crateCounter = 1;
+
+  function renderHud(): void {
+    const platformY = liftPlatform.body.translation().y.toFixed(2);
+    const nextText = [
+      `Crates: ${entities.length}`,
+      `In Zone (${triggerZone.id}): ${triggerZone.insideIds.size}`,
+      `Switch (${pulseSwitch.id}): ${pulseSwitch.isOn ? 'ON' : 'OFF'}`,
+      `Platform Y: ${platformY}m`,
+      `[R] Reset crates & switch`,
+    ].join(' | ');
+
+    if (nextText !== lastHudText) {
+      lastHudText = nextText;
+      hudEl.textContent = nextText;
+    }
+  }
+
+  function registerCrate(crate: PhysicsEntity): void {
+    entities.push(crate);
+    placementTargets.push(crate.mesh);
+    interactables.push({
+      id: crate.id,
+      mesh: crate.mesh,
+      setHighlighted: (highlighted) => setEntityHighlighted(crate, highlighted),
+      onInteract: () => pushEntity(crate, 1.5, 5.0, -1.0),
+    });
+  }
+
+  function resetDynamicScene(): void {
+    hoveredEntity = null;
+    hoveredInteractable = null;
+
+    const currentCrates = [...entities];
+    for (const crate of currentCrates) {
+      const idx = interactables.findIndex((item) => item.mesh === crate.mesh);
+      if (idx !== -1) {
+        interactables.splice(idx, 1);
+      }
+      removeEntity(world, scene, crate, entities, placementTargets);
+    }
+
+    pulseSwitch.resetState();
+    triggerZone.insideIds.clear();
+    triggerZone.setActive(false);
+
+    crateCounter = 1;
+    registerCrate(
+      spawnCrate(world, RAPIER, scene, `crate-${crateCounter++}`, 0, 3, 0)
+    );
+    registerCrate(
+      spawnCrate(world, RAPIER, scene, `crate-${crateCounter++}`, 0.35, 5.5, 0.2)
+    );
+    registerCrate(
+      spawnCrate(world, RAPIER, scene, `crate-${crateCounter++}`, -2, 0.6, 1)
+    );
+
+    renderHud();
+  }
+
+  resetDynamicScene();
 
   function updatePointer(clientX: number, clientY: number): void {
     const rect = renderer.domElement.getBoundingClientRect();
@@ -206,23 +278,26 @@ async function bootstrap(): Promise<void> {
       halfExtent
     );
 
-    entities.push(newCrate);
-    placementTargets.push(newCrate.mesh);
-    interactables.push({
-      id: newCrate.id,
-      mesh: newCrate.mesh,
-      setHighlighted: (highlighted) => setEntityHighlighted(newCrate, highlighted),
-      onInteract: () => pushEntity(newCrate, 1.5, 5.0, -1.0),
-    });
+    registerCrate(newCrate);
   });
 
   window.addEventListener('keydown', (event) => {
+    const keyLower = event.key.toLowerCase();
+
+    if (keyLower === 'r' || keyLower === 'к') {
+      event.preventDefault();
+      resetDynamicScene();
+      updateHoverState(event.shiftKey);
+      return;
+    }
+
     if (!hoveredEntity) return;
 
     const isDeleteKey =
       event.key === 'Delete' ||
       event.key === 'Backspace' ||
-      event.key.toLowerCase() === 'x';
+      keyLower === 'x' ||
+      keyLower === 'ч';
 
     if (!isDeleteKey) return;
 
@@ -251,11 +326,36 @@ async function bootstrap(): Promise<void> {
     renderer.setSize(window.innerWidth, window.innerHeight);
   });
 
+  let lastTime = performance.now();
+
   function animate(): void {
     requestAnimationFrame(animate);
 
+    const now = performance.now();
+    const dt = Math.min((now - lastTime) / 1000, 0.05);
+    lastTime = now;
+
+    const shouldRaise = pulseSwitch.isOn || triggerZone.insideIds.size > 0;
+    const targetY = shouldRaise ? liftPlatform.maxY : liftPlatform.minY;
+    const current = liftPlatform.body.translation();
+    const deltaY = targetY - current.y;
+    const maxStep = liftPlatform.speed * dt;
+    const nextY =
+      Math.abs(deltaY) <= maxStep
+        ? targetY
+        : current.y + Math.sign(deltaY) * maxStep;
+
+    liftPlatform.body.setNextKinematicTranslation({
+      x: liftPlatform.baseX,
+      y: nextY,
+      z: liftPlatform.baseZ,
+    });
+
     eventQueue.clear();
     world.step(eventQueue);
+
+    const actualPos = liftPlatform.body.translation();
+    liftPlatform.mesh.position.set(actualPos.x, actualPos.y, actualPos.z);
 
     eventQueue.drainCollisionEvents((handle1, handle2, started) => {
       const zoneHandle = triggerZone.collider.handle;
@@ -285,6 +385,7 @@ async function bootstrap(): Promise<void> {
 
     syncEntities(entities);
     controls.update();
+    renderHud();
 
     renderer.render(scene, camera);
   }

@@ -17,6 +17,7 @@ export interface PhysicsEntity {
 export interface SwitchEntity extends Interactable {
   isOn: boolean;
   body: RAPIER.RigidBody;
+  resetState: () => void;
 }
 
 export interface TriggerZone {
@@ -25,6 +26,17 @@ export interface TriggerZone {
   collider: RAPIER.Collider;
   insideIds: Set<string>;
   setActive: (active: boolean) => void;
+}
+
+export interface PlatformEntity {
+  id: string;
+  mesh: THREE.Mesh;
+  body: RAPIER.RigidBody;
+  baseX: number;
+  baseZ: number;
+  minY: number;
+  maxY: number;
+  speed: number;
 }
 
 export function createStaticFloor(
@@ -255,6 +267,12 @@ export function createSwitch(
       mesh.position.y = (height * mesh.scale.y) / 2;
       onToggle?.(switchEntity.isOn);
     },
+    resetState() {
+      switchEntity.isOn = false;
+      material.color.setHex(0xe63946);
+      mesh.scale.y = 1.0;
+      mesh.position.y = height / 2;
+    },
   };
 
   return switchEntity;
@@ -327,4 +345,84 @@ export function createTriggerZone(
       material.opacity = active ? 0.35 : 0.2;
     },
   };
+}
+
+export function createPlatform(
+  world: RAPIER.World,
+  rapier: typeof RAPIER,
+  scene: THREE.Scene,
+  id: string,
+  x: number,
+  z: number,
+  minY = 0.25,
+  maxY = 2.2,
+  speed = 3.0
+): PlatformEntity {
+  const width = 2.4;
+  const height = 0.5;
+  const depth = 2.4;
+
+  const bodyDesc = rapier.RigidBodyDesc.kinematicPositionBased().setTranslation(
+    x,
+    minY,
+    z
+  );
+  const body = world.createRigidBody(bodyDesc);
+  const colliderDesc = rapier.ColliderDesc.cuboid(
+    width / 2,
+    height / 2,
+    depth / 2
+  );
+  world.createCollider(colliderDesc, body);
+
+  const material = new THREE.MeshStandardMaterial({
+    color: 0x8338ec,
+  });
+
+  const mesh = new THREE.Mesh(
+    new THREE.BoxGeometry(width, height, depth),
+    material
+  );
+  mesh.position.set(x, minY, z);
+  mesh.castShadow = true;
+  mesh.receiveShadow = true;
+  scene.add(mesh);
+
+  return {
+    id,
+    mesh,
+    body,
+    baseX: x,
+    baseZ: z,
+    minY,
+    maxY,
+    speed,
+  };
+}
+
+export function updatePlatform(
+  platform: PlatformEntity,
+  raised: boolean,
+  dt: number
+): void {
+  const targetY = raised ? platform.maxY : platform.minY;
+  const current = platform.body.translation();
+  const deltaY = targetY - current.y;
+  const maxStep = platform.speed * dt;
+
+  let nextY = current.y;
+  if (Math.abs(deltaY) <= maxStep) {
+    nextY = targetY;
+  } else {
+    nextY = current.y + Math.sign(deltaY) * maxStep;
+  }
+
+  platform.body.setNextKinematicTranslation({
+    x: platform.baseX,
+    y: nextY,
+    z: platform.baseZ,
+  });
+
+  const actual = platform.body.translation();
+  platform.mesh.position.set(actual.x, actual.y, actual.z);
 }
