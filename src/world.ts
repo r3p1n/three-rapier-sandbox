@@ -1,10 +1,30 @@
 import * as THREE from 'three';
 import type RAPIER from '@dimforge/rapier3d-compat';
 
+export interface Interactable {
+  id: string;
+  mesh: THREE.Object3D;
+  onInteract: () => void;
+  setHighlighted?: (highlighted: boolean) => void;
+}
+
 export interface PhysicsEntity {
   id: string;
   mesh: THREE.Mesh;
   body: RAPIER.RigidBody;
+}
+
+export interface SwitchEntity extends Interactable {
+  isOn: boolean;
+  body: RAPIER.RigidBody;
+}
+
+export interface TriggerZone {
+  id: string;
+  mesh: THREE.Mesh;
+  collider: RAPIER.Collider;
+  insideIds: Set<string>;
+  setActive: (active: boolean) => void;
 }
 
 export function createStaticFloor(
@@ -184,4 +204,127 @@ export function removeEntity(
   if (targetIndex !== -1) {
     placementTargets.splice(targetIndex, 1);
   }
+}
+
+export function createSwitch(
+  world: RAPIER.World,
+  rapier: typeof RAPIER,
+  scene: THREE.Scene,
+  id: string,
+  x: number,
+  z: number,
+  onToggle?: (isOn: boolean) => void
+): SwitchEntity {
+  const width = 1.1;
+  const height = 0.35;
+  const depth = 1.1;
+
+  const bodyDesc = rapier.RigidBodyDesc.fixed().setTranslation(x, height / 2, z);
+  const body = world.createRigidBody(bodyDesc);
+  const colliderDesc = rapier.ColliderDesc.cuboid(width / 2, height / 2, depth / 2);
+  world.createCollider(colliderDesc, body);
+
+  const material = new THREE.MeshStandardMaterial({
+    color: 0xe63946,
+    emissive: 0x000000,
+    emissiveIntensity: 0,
+  });
+
+  const mesh = new THREE.Mesh(
+    new THREE.BoxGeometry(width, height, depth),
+    material
+  );
+  mesh.position.set(x, height / 2, z);
+  mesh.castShadow = true;
+  mesh.receiveShadow = true;
+  scene.add(mesh);
+
+  const switchEntity: SwitchEntity = {
+    id,
+    mesh,
+    body,
+    isOn: false,
+    setHighlighted(highlighted: boolean) {
+      material.emissive.setHex(highlighted ? 0xffbe0b : 0x000000);
+      material.emissiveIntensity = highlighted ? 0.45 : 0;
+    },
+    onInteract() {
+      switchEntity.isOn = !switchEntity.isOn;
+      material.color.setHex(switchEntity.isOn ? 0x2a9d8f : 0xe63946);
+      mesh.scale.y = switchEntity.isOn ? 0.75 : 1.0;
+      mesh.position.y = (height * mesh.scale.y) / 2;
+      onToggle?.(switchEntity.isOn);
+    },
+  };
+
+  return switchEntity;
+}
+
+export function findHoveredInteractable(
+  raycaster: THREE.Raycaster,
+  pointer: THREE.Vector2,
+  camera: THREE.Camera,
+  interactables: Interactable[]
+): Interactable | null {
+  raycaster.setFromCamera(pointer, camera);
+  const meshes = interactables.map((item) => item.mesh);
+  const hits = raycaster.intersectObjects(meshes, false);
+
+  if (hits.length === 0) {
+    return null;
+  }
+
+  const hitMesh = hits[0].object;
+  return interactables.find((item) => item.mesh === hitMesh) ?? null;
+}
+
+export function createTriggerZone(
+  world: RAPIER.World,
+  rapier: typeof RAPIER,
+  scene: THREE.Scene,
+  id: string,
+  x: number,
+  y: number,
+  z: number,
+  sizeX = 2.4,
+  sizeY = 2.0,
+  sizeZ = 2.4
+): TriggerZone {
+  const bodyDesc = rapier.RigidBodyDesc.fixed().setTranslation(x, y, z);
+  const body = world.createRigidBody(bodyDesc);
+
+  const colliderDesc = rapier.ColliderDesc.cuboid(
+    sizeX / 2,
+    sizeY / 2,
+    sizeZ / 2
+  )
+    .setSensor(true)
+    .setActiveEvents(rapier.ActiveEvents.COLLISION_EVENTS);
+
+  const collider = world.createCollider(colliderDesc, body);
+
+  const material = new THREE.MeshStandardMaterial({
+    color: 0x4cc9f0,
+    transparent: true,
+    opacity: 0.2,
+    depthWrite: false,
+  });
+
+  const mesh = new THREE.Mesh(
+    new THREE.BoxGeometry(sizeX, sizeY, sizeZ),
+    material
+  );
+  mesh.position.set(x, y, z);
+  scene.add(mesh);
+
+  return {
+    id,
+    mesh,
+    collider,
+    insideIds: new Set<string>(),
+    setActive(active: boolean) {
+      material.color.setHex(active ? 0x06d6a0 : 0x4cc9f0);
+      material.opacity = active ? 0.35 : 0.2;
+    },
+  };
 }

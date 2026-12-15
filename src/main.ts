@@ -5,13 +5,16 @@ import RAPIER from '@dimforge/rapier3d-compat';
 import {
   createGhostCrate,
   createStaticFloor,
-  findHoveredEntity,
+  createSwitch,
+  createTriggerZone,
+  findHoveredInteractable,
   getPlacementPoint,
   pushEntity,
   removeEntity,
   setEntityHighlighted,
   spawnCrate,
   syncEntities,
+  type Interactable,
   type PhysicsEntity,
 } from './world';
 
@@ -20,6 +23,7 @@ async function bootstrap(): Promise<void> {
 
   const gravity = new RAPIER.Vector3(0, -9.81, 0);
   const world = new RAPIER.World(gravity);
+  const eventQueue = new RAPIER.EventQueue(true);
 
   const scene = new THREE.Scene();
   scene.background = new THREE.Color(0x11131a);
@@ -68,11 +72,49 @@ async function bootstrap(): Promise<void> {
     placementTargets.push(entity.mesh);
   }
 
+  const pulseSwitch = createSwitch(
+    world,
+    RAPIER,
+    scene,
+    'switch-1',
+    2.5,
+    1.5,
+    (isOn) => {
+      if (isOn) {
+        for (const item of entities) {
+          pushEntity(item, 0, 5.5, 0);
+        }
+      }
+    }
+  );
+  placementTargets.push(pulseSwitch.mesh);
+
+  const interactables: Interactable[] = [
+    pulseSwitch,
+    ...entities.map((entity): Interactable => ({
+      id: entity.id,
+      mesh: entity.mesh,
+      setHighlighted: (highlighted) => setEntityHighlighted(entity, highlighted),
+      onInteract: () => pushEntity(entity, 1.5, 5.0, -1.0),
+    })),
+  ];
+
+  const triggerZone = createTriggerZone(
+    world,
+    RAPIER,
+    scene,
+    'zone-1',
+    -2.5,
+    1.0,
+    -1.5
+  );
+
   const halfExtent = 0.5;
   const ghostMesh = createGhostCrate(scene, halfExtent);
 
   const raycaster = new THREE.Raycaster();
   const pointer = new THREE.Vector2();
+  let hoveredInteractable: Interactable | null = null;
   let hoveredEntity: PhysicsEntity | null = null;
   let downX = 0;
   let downY = 0;
@@ -84,17 +126,34 @@ async function bootstrap(): Promise<void> {
     pointer.y = -((clientY - rect.top) / rect.height) * 2 + 1;
   }
 
-  function updateHoverState(shiftPressed: boolean): void {
-    const nextHovered = findHoveredEntity(raycaster, pointer, camera, entities);
+  function findEntityByColliderHandle(handle: number): PhysicsEntity | null {
+    return (
+      entities.find(
+        (item) =>
+          item.body.numColliders() > 0 && item.body.collider(0).handle === handle
+      ) ?? null
+    );
+  }
 
-    if (nextHovered !== hoveredEntity) {
-      setEntityHighlighted(hoveredEntity, false);
-      hoveredEntity = nextHovered;
-      setEntityHighlighted(hoveredEntity, true);
+  function updateHoverState(shiftPressed: boolean): void {
+    const nextInteractable = findHoveredInteractable(
+      raycaster,
+      pointer,
+      camera,
+      interactables
+    );
+
+    if (nextInteractable !== hoveredInteractable) {
+      hoveredInteractable?.setHighlighted?.(false);
+      hoveredInteractable = nextInteractable;
+      hoveredInteractable?.setHighlighted?.(true);
     }
 
-    // У режимі Shift + клік по об'єкту або коли курсор на ящику — ховаємо ghost прев'ю
-    if (hoveredEntity && shiftPressed) {
+    hoveredEntity = hoveredInteractable
+      ? entities.find((item) => item.mesh === hoveredInteractable?.mesh) ?? null
+      : null;
+
+    if (hoveredInteractable && shiftPressed) {
       ghostMesh.visible = false;
       return;
     }
@@ -128,8 +187,8 @@ async function bootstrap(): Promise<void> {
 
     updatePointer(event.clientX, event.clientY);
 
-    if (event.shiftKey && hoveredEntity) {
-      pushEntity(hoveredEntity, 1.5, 5.0, -1.0);
+    if (event.shiftKey && hoveredInteractable) {
+      hoveredInteractable.onInteract();
       return;
     }
 
@@ -149,6 +208,12 @@ async function bootstrap(): Promise<void> {
 
     entities.push(newCrate);
     placementTargets.push(newCrate.mesh);
+    interactables.push({
+      id: newCrate.id,
+      mesh: newCrate.mesh,
+      setHighlighted: (highlighted) => setEntityHighlighted(newCrate, highlighted),
+      onInteract: () => pushEntity(newCrate, 1.5, 5.0, -1.0),
+    });
   });
 
   window.addEventListener('keydown', (event) => {
@@ -164,6 +229,17 @@ async function bootstrap(): Promise<void> {
     event.preventDefault();
     const targetToRemove = hoveredEntity;
     hoveredEntity = null;
+    hoveredInteractable = null;
+
+    const interactableIndex = interactables.findIndex(
+      (item) => item.mesh === targetToRemove.mesh
+    );
+    if (interactableIndex !== -1) {
+      interactables.splice(interactableIndex, 1);
+    }
+
+    triggerZone.insideIds.delete(targetToRemove.id);
+    triggerZone.setActive(triggerZone.insideIds.size > 0);
 
     removeEntity(world, scene, targetToRemove, entities, placementTargets);
     updateHoverState(event.shiftKey);
@@ -178,7 +254,35 @@ async function bootstrap(): Promise<void> {
   function animate(): void {
     requestAnimationFrame(animate);
 
-    world.step();
+    eventQueue.clear();
+    world.step(eventQueue);
+
+    eventQueue.drainCollisionEvents((handle1, handle2, started) => {
+      const zoneHandle = triggerZone.collider.handle;
+
+      let otherHandle: number | null = null;
+      if (handle1 === zoneHandle) {
+        otherHandle = handle2;
+      } else if (handle2 === zoneHandle) {
+        otherHandle = handle1;
+      }
+
+      if (otherHandle === null) return;
+
+      const entity = findEntityByColliderHandle(otherHandle);
+      if (!entity) return;
+
+      if (started) {
+        triggerZone.insideIds.add(entity.id);
+        console.log(`[Trigger ${triggerZone.id}] увійшов: ${entity.id}`);
+      } else {
+        triggerZone.insideIds.delete(entity.id);
+        console.log(`[Trigger ${triggerZone.id}] вийшов: ${entity.id}`);
+      }
+
+      triggerZone.setActive(triggerZone.insideIds.size > 0);
+    });
+
     syncEntities(entities);
     controls.update();
 
