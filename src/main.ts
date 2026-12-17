@@ -5,6 +5,7 @@ import RAPIER from '@dimforge/rapier3d-compat';
 import {
   createGhostCrate,
   createPlatform,
+  createSpringCrate,
   createStaticFloor,
   createSwitch,
   createTriggerZone,
@@ -15,9 +16,12 @@ import {
   setEntityHighlighted,
   spawnCrate,
   syncEntities,
+  syncSpringCrate,
   type Interactable,
   type PhysicsEntity,
 } from './world';
+
+type ToolMode = 'build' | 'push' | 'erase' | 'inspect';
 
 async function bootstrap(): Promise<void> {
   await RAPIER.init();
@@ -128,20 +132,28 @@ async function bootstrap(): Promise<void> {
   const pointer = new THREE.Vector2();
   let hoveredInteractable: Interactable | null = null;
   let hoveredEntity: PhysicsEntity | null = null;
+  let activeMode: ToolMode = 'build';
+  let inspectInfo = 'none';
   let downX = 0;
   let downY = 0;
   let crateCounter = 1;
 
   function renderHud(): void {
     const platformY = liftPlatform.body.translation().y.toFixed(2);
-    const nextText = [
+    const parts = [
+      `Mode: ${activeMode.toUpperCase()} [1-4]`,
       `Crates: ${entities.length}`,
       `In Zone (${triggerZone.id}): ${triggerZone.insideIds.size}`,
       `Switch (${pulseSwitch.id}): ${pulseSwitch.isOn ? 'ON' : 'OFF'}`,
       `Platform Y: ${platformY}m`,
-      `[R] Reset crates & switch`,
-    ].join(' | ');
+      `[R] Reset`,
+    ];
 
+    if (activeMode === 'inspect') {
+      parts.push(`Inspect: ${inspectInfo}`);
+    }
+
+    const nextText = parts.join(' | ');
     if (nextText !== lastHudText) {
       lastHudText = nextText;
       hudEl.textContent = nextText;
@@ -159,12 +171,126 @@ async function bootstrap(): Promise<void> {
     });
   }
 
+  const springCrate = createSpringCrate(
+    world,
+    RAPIER,
+    scene,
+    'spring-crate-1',
+    new THREE.Vector3(2.0, 5.8, -1.5),
+    2.0,
+    18.0,
+    1.6,
+    halfExtent
+  );
+  registerCrate(springCrate.crate);
+
+  function updateHoverState(shiftPressed: boolean): void {
+    const nextInteractable = findHoveredInteractable(
+      raycaster,
+      pointer,
+      camera,
+      interactables
+    );
+
+    if (nextInteractable !== hoveredInteractable) {
+      hoveredInteractable?.setHighlighted?.(false);
+      hoveredInteractable = nextInteractable;
+    }
+
+    hoveredEntity = hoveredInteractable
+      ? entities.find((item) => item.mesh === hoveredInteractable?.mesh) ?? null
+      : null;
+
+    const isInteractingWithHovered =
+      hoveredInteractable !== null && (activeMode !== 'build' || shiftPressed);
+
+    if (isInteractingWithHovered && hoveredInteractable) {
+      hoveredInteractable.setHighlighted?.(true);
+      const hoverMat = (hoveredInteractable.mesh as THREE.Mesh).material;
+      if (hoverMat instanceof THREE.MeshStandardMaterial) {
+        const canEraseHere =
+          activeMode === 'erase' &&
+          hoveredEntity !== null &&
+          hoveredEntity.id !== springCrate.crate.id;
+        hoverMat.emissive.setHex(canEraseHere ? 0xef476f : 0xffbe0b);
+        hoverMat.emissiveIntensity = canEraseHere ? 0.55 : 0.45;
+      }
+    } else {
+      hoveredInteractable?.setHighlighted?.(false);
+    }
+
+    const showGhost = activeMode === 'build' && !shiftPressed;
+
+    if (!showGhost) {
+      ghostMesh.visible = false;
+      return;
+    }
+
+    const point = getPlacementPoint(raycaster, pointer, camera, placementTargets);
+    if (!point) {
+      ghostMesh.visible = false;
+      return;
+    }
+
+    ghostMesh.position.set(point.x, point.y + halfExtent, point.z);
+    ghostMesh.visible = true;
+  }
+
+  function setMode(nextMode: ToolMode): void {
+    activeMode = nextMode;
+    if (nextMode !== 'inspect') {
+      inspectInfo = 'none';
+    }
+    updateHoverState(false);
+    renderHud();
+  }
+
+  function removeTargetCrate(
+    targetToRemove: PhysicsEntity,
+    shiftPressed: boolean
+  ): void {
+    if (targetToRemove.id === springCrate.crate.id) return;
+
+    if (hoveredEntity === targetToRemove) {
+      hoveredEntity = null;
+      hoveredInteractable = null;
+    }
+
+    const interactableIndex = interactables.findIndex(
+      (item) => item.mesh === targetToRemove.mesh
+    );
+    if (interactableIndex !== -1) {
+      interactables.splice(interactableIndex, 1);
+    }
+
+    triggerZone.insideIds.delete(targetToRemove.id);
+    triggerZone.setActive(triggerZone.insideIds.size > 0);
+
+    removeEntity(world, scene, targetToRemove, entities, placementTargets);
+    updateHoverState(shiftPressed);
+  }
+
   function resetDynamicScene(): void {
     hoveredEntity = null;
     hoveredInteractable = null;
 
     const currentCrates = [...entities];
     for (const crate of currentCrates) {
+      if (crate.id === springCrate.crate.id) {
+        crate.body.setTranslation(
+          {
+            x: springCrate.anchorPos.x,
+            y: springCrate.anchorPos.y - 2.0 - halfExtent,
+            z: springCrate.anchorPos.z,
+          },
+          true
+        );
+        crate.body.setLinvel({ x: 0, y: 0, z: 0 }, true);
+        crate.body.setAngvel({ x: 0, y: 0, z: 0 }, true);
+        crate.body.setRotation({ x: 0, y: 0, z: 0, w: 1 }, true);
+        continue;
+      }
+
       const idx = interactables.findIndex((item) => item.mesh === crate.mesh);
       if (idx !== -1) {
         interactables.splice(idx, 1);
@@ -175,6 +301,7 @@ async function bootstrap(): Promise<void> {
     pulseSwitch.resetState();
     triggerZone.insideIds.clear();
     triggerZone.setActive(false);
+    inspectInfo = 'none';
 
     crateCounter = 1;
     registerCrate(
@@ -187,6 +314,7 @@ async function bootstrap(): Promise<void> {
       spawnCrate(world, RAPIER, scene, `crate-${crateCounter++}`, -2, 0.6, 1)
     );
 
+    syncSpringCrate(springCrate);
     renderHud();
   }
 
@@ -205,39 +333,6 @@ async function bootstrap(): Promise<void> {
           item.body.numColliders() > 0 && item.body.collider(0).handle === handle
       ) ?? null
     );
-  }
-
-  function updateHoverState(shiftPressed: boolean): void {
-    const nextInteractable = findHoveredInteractable(
-      raycaster,
-      pointer,
-      camera,
-      interactables
-    );
-
-    if (nextInteractable !== hoveredInteractable) {
-      hoveredInteractable?.setHighlighted?.(false);
-      hoveredInteractable = nextInteractable;
-      hoveredInteractable?.setHighlighted?.(true);
-    }
-
-    hoveredEntity = hoveredInteractable
-      ? entities.find((item) => item.mesh === hoveredInteractable?.mesh) ?? null
-      : null;
-
-    if (hoveredInteractable && shiftPressed) {
-      ghostMesh.visible = false;
-      return;
-    }
-
-    const point = getPlacementPoint(raycaster, pointer, camera, placementTargets);
-    if (!point) {
-      ghostMesh.visible = false;
-      return;
-    }
-
-    ghostMesh.position.set(point.x, point.y + halfExtent, point.z);
-    ghostMesh.visible = true;
   }
 
   renderer.domElement.addEventListener('pointermove', (event) => {
@@ -264,6 +359,31 @@ async function bootstrap(): Promise<void> {
       return;
     }
 
+    if (activeMode === 'push') {
+      hoveredInteractable?.onInteract();
+      return;
+    }
+
+    if (activeMode === 'erase') {
+      if (hoveredEntity) {
+        removeTargetCrate(hoveredEntity, event.shiftKey);
+      }
+      return;
+    }
+
+    if (activeMode === 'inspect') {
+      if (!hoveredInteractable) {
+        inspectInfo = 'empty space';
+      } else if (hoveredEntity) {
+        const p = hoveredEntity.body.translation();
+        inspectInfo = `${hoveredEntity.id} @ (${p.x.toFixed(1)}, ${p.y.toFixed(1)}, ${p.z.toFixed(1)})`;
+      } else {
+        inspectInfo = `${hoveredInteractable.id} (state=${pulseSwitch.isOn ? 'ON' : 'OFF'})`;
+      }
+      renderHud();
+      return;
+    }
+
     const point = getPlacementPoint(raycaster, pointer, camera, placementTargets);
     if (!point) return;
 
@@ -284,6 +404,23 @@ async function bootstrap(): Promise<void> {
   window.addEventListener('keydown', (event) => {
     const keyLower = event.key.toLowerCase();
 
+    if (event.key === '1') {
+      setMode('build');
+      return;
+    }
+    if (event.key === '2') {
+      setMode('push');
+      return;
+    }
+    if (event.key === '3') {
+      setMode('erase');
+      return;
+    }
+    if (event.key === '4') {
+      setMode('inspect');
+      return;
+    }
+
     if (keyLower === 'r' || keyLower === 'к') {
       event.preventDefault();
       resetDynamicScene();
@@ -302,22 +439,7 @@ async function bootstrap(): Promise<void> {
     if (!isDeleteKey) return;
 
     event.preventDefault();
-    const targetToRemove = hoveredEntity;
-    hoveredEntity = null;
-    hoveredInteractable = null;
-
-    const interactableIndex = interactables.findIndex(
-      (item) => item.mesh === targetToRemove.mesh
-    );
-    if (interactableIndex !== -1) {
-      interactables.splice(interactableIndex, 1);
-    }
-
-    triggerZone.insideIds.delete(targetToRemove.id);
-    triggerZone.setActive(triggerZone.insideIds.size > 0);
-
-    removeEntity(world, scene, targetToRemove, entities, placementTargets);
-    updateHoverState(event.shiftKey);
+    removeTargetCrate(hoveredEntity, event.shiftKey);
   });
 
   window.addEventListener('resize', () => {
@@ -384,6 +506,7 @@ async function bootstrap(): Promise<void> {
     });
 
     syncEntities(entities);
+    syncSpringCrate(springCrate);
     controls.update();
     renderHud();
 

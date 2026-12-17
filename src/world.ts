@@ -39,6 +39,13 @@ export interface PlatformEntity {
   speed: number;
 }
 
+export interface SpringCrate {
+  anchorPos: THREE.Vector3;
+  crate: PhysicsEntity;
+  joint: RAPIER.ImpulseJoint;
+  line: THREE.Line;
+}
+
 export function createStaticFloor(
   world: RAPIER.World,
   rapier: typeof RAPIER,
@@ -425,4 +432,77 @@ export function updatePlatform(
 
   const actual = platform.body.translation();
   platform.mesh.position.set(actual.x, actual.y, actual.z);
+}
+
+export function createSpringCrate(
+  world: RAPIER.World,
+  rapier: typeof RAPIER,
+  scene: THREE.Scene,
+  id: string,
+  anchorPos: THREE.Vector3,
+  restLength = 2.0,
+  stiffness = 18.0,
+  damping = 1.6,
+  halfExtent = 0.5
+): SpringCrate {
+  // Нерухомий якір у повітрі, до якого кріпиться пружина
+  const anchorBody = world.createRigidBody(
+    rapier.RigidBodyDesc.fixed().setTranslation(
+      anchorPos.x,
+      anchorPos.y,
+      anchorPos.z
+    )
+  );
+
+  // Динамічний ящик під якорем
+  const crate = spawnCrate(
+    world,
+    rapier,
+    scene,
+    id,
+    anchorPos.x,
+    anchorPos.y - restLength - halfExtent,
+    anchorPos.z,
+    halfExtent
+  );
+
+  // Локальні точки кріплення: центр якоря та верхня грань ящика
+  const anchor1 = { x: 0, y: 0, z: 0 };
+  const anchor2 = { x: 0, y: halfExtent, z: 0 };
+
+  const springParams = rapier.JointData.spring(
+    restLength,
+    stiffness,
+    damping,
+    anchor1,
+    anchor2
+  );
+
+  const joint = world.createImpulseJoint(springParams, anchorBody, crate.body, true);
+
+  // Візуальна лінія між якорем і точкою кріплення на ящику
+  const geometry = new THREE.BufferGeometry().setFromPoints([
+    anchorPos.clone(),
+    new THREE.Vector3(anchorPos.x, anchorPos.y - restLength, anchorPos.z),
+  ]);
+  const material = new THREE.LineBasicMaterial({ color: 0xffbe0b });
+  const line = new THREE.Line(geometry, material);
+  scene.add(line);
+
+  return { anchorPos, crate, joint, line };
+}
+
+export function syncSpringCrate(springCrate: SpringCrate): void {
+  const pos = springCrate.crate.body.translation();
+  const quat = springCrate.crate.body.rotation();
+
+  const topAnchorWorld = new THREE.Vector3(0, 0.5, 0)
+    .applyQuaternion(new THREE.Quaternion(quat.x, quat.y, quat.z, quat.w))
+    .add(new THREE.Vector3(pos.x, pos.y, pos.z));
+
+  const positions = springCrate.line.geometry.attributes
+    .position as THREE.BufferAttribute;
+  positions.setXYZ(0, springCrate.anchorPos.x, springCrate.anchorPos.y, springCrate.anchorPos.z);
+  positions.setXYZ(1, topAnchorWorld.x, topAnchorWorld.y, topAnchorWorld.z);
+  positions.needsUpdate = true;
 }
