@@ -1,6 +1,14 @@
 import * as THREE from 'three';
 import type RAPIER from '@dimforge/rapier3d-compat';
 
+export const COLLISION_GROUPS = {
+  FLOOR: 1 << 0,
+  PLAYER: 1 << 1,
+  KEY_CRATE: 1 << 2,
+  NORMAL_CRATE: 1 << 3,
+  SENSOR: 1 << 4,
+} as const;
+
 export interface Interactable {
   id: string;
   mesh: THREE.Object3D;
@@ -46,6 +54,24 @@ export interface SpringCrate {
   line: THREE.Line;
 }
 
+export interface PlayerEntity {
+  id: string;
+  mesh: THREE.Mesh;
+  body: RAPIER.RigidBody;
+  collider: RAPIER.Collider;
+  speed: number;
+  jumpSpeed: number;
+  vy: number;
+  halfHeight: number;
+  spawnPos: THREE.Vector3;
+}
+
+export interface GoalOrb {
+  mesh: THREE.Mesh;
+  sensorCollider: RAPIER.Collider;
+  baseY: number;
+}
+
 export function createStaticFloor(
   world: RAPIER.World,
   rapier: typeof RAPIER,
@@ -79,25 +105,51 @@ export function spawnCrate(
   x: number,
   y: number,
   z: number,
-  halfExtent = 0.5
+  halfExtent = 0.5,
+  isKey = false
 ): PhysicsEntity {
   const safeY = Math.max(y, halfExtent + 0.05);
 
-  const bodyDesc = rapier.RigidBodyDesc.dynamic()
-    .setTranslation(x, safeY, z)
-    .setCanSleep(true);
+  const bodyDesc = rapier.RigidBodyDesc.dynamic().setTranslation(x, safeY, z);
   const body = world.createRigidBody(bodyDesc);
 
-  const colliderDesc = rapier.ColliderDesc.cuboid(halfExtent, halfExtent, halfExtent)
+  const membership = isKey
+    ? COLLISION_GROUPS.KEY_CRATE
+    : COLLISION_GROUPS.NORMAL_CRATE;
+
+  const filter =
+    COLLISION_GROUPS.FLOOR |
+    COLLISION_GROUPS.PLAYER |
+    COLLISION_GROUPS.KEY_CRATE |
+    COLLISION_GROUPS.NORMAL_CRATE |
+    COLLISION_GROUPS.SENSOR;
+
+  const colliderDesc = rapier.ColliderDesc.cuboid(
+    halfExtent,
+    halfExtent,
+    halfExtent
+  )
     .setDensity(1.0)
+    .setRestitution(0.2)
     .setFriction(0.7)
-    .setRestitution(0.15);
+    .setCollisionGroups(packCollisionGroups(membership, filter))
+    .setActiveEvents(rapier.ActiveEvents.COLLISION_EVENTS);
+
   world.createCollider(colliderDesc, body);
 
-  const mesh = new THREE.Mesh(
-    new THREE.BoxGeometry(halfExtent * 2, halfExtent * 2, halfExtent * 2),
-    new THREE.MeshStandardMaterial({ color: 0xf4a261 })
+  const geometry = new THREE.BoxGeometry(
+    halfExtent * 2,
+    halfExtent * 2,
+    halfExtent * 2
   );
+  const material = new THREE.MeshStandardMaterial({
+    color: isKey ? 0xff9f1c : 0x4ea8de,
+    roughness: 0.45,
+    metalness: 0.1,
+  });
+
+  const mesh = new THREE.Mesh(geometry, material);
+  mesh.position.set(x, safeY, z);
   mesh.castShadow = true;
   mesh.receiveShadow = true;
   scene.add(mesh);
@@ -309,49 +361,50 @@ export function createTriggerZone(
   scene: THREE.Scene,
   id: string,
   x: number,
-  y: number,
   z: number,
-  sizeX = 2.4,
-  sizeY = 2.0,
-  sizeZ = 2.4
+  width = 3.0,
+  height = 2.0,
+  depth = 3.0
 ): TriggerZone {
-  const bodyDesc = rapier.RigidBodyDesc.fixed().setTranslation(x, y, z);
-  const body = world.createRigidBody(bodyDesc);
+  const safeWidth = Math.max(0.2, Math.abs(width));
+  const safeHeight = Math.max(0.2, Math.abs(height));
+  const safeDepth = Math.max(0.2, Math.abs(depth));
 
-  const colliderDesc = rapier.ColliderDesc.cuboid(
-    sizeX / 2,
-    sizeY / 2,
-    sizeZ / 2
-  )
-    .setSensor(true)
-    .setActiveEvents(rapier.ActiveEvents.COLLISION_EVENTS);
-
-  const collider = world.createCollider(colliderDesc, body);
-
+  const geometry = new THREE.BoxGeometry(safeWidth, safeHeight, safeDepth);
   const material = new THREE.MeshStandardMaterial({
-    color: 0x4cc9f0,
+    color: 0x3a86ff,
     transparent: true,
-    opacity: 0.2,
+    opacity: 0.22,
+    roughness: 0.3,
+    metalness: 0.05,
     depthWrite: false,
   });
 
-  const mesh = new THREE.Mesh(
-    new THREE.BoxGeometry(sizeX, sizeY, sizeZ),
-    material
-  );
-  mesh.position.set(x, y, z);
+  const mesh = new THREE.Mesh(geometry, material);
+  mesh.position.set(x, safeHeight / 2, z);
   scene.add(mesh);
 
-  return {
-    id,
-    mesh,
-    collider,
-    insideIds: new Set<string>(),
-    setActive(active: boolean) {
-      material.color.setHex(active ? 0x06d6a0 : 0x4cc9f0);
-      material.opacity = active ? 0.35 : 0.2;
-    },
+  const sensorDesc = rapier.ColliderDesc.cuboid(
+    safeWidth / 2,
+    safeHeight / 2,
+    safeDepth / 2
+  )
+    .setTranslation(x, safeHeight / 2, z)
+    .setSensor(true)
+    .setCollisionGroups(
+      packCollisionGroups(COLLISION_GROUPS.SENSOR, COLLISION_GROUPS.KEY_CRATE)
+    )
+    .setActiveEvents(rapier.ActiveEvents.COLLISION_EVENTS);
+
+  const collider = world.createCollider(sensorDesc);
+  const insideIds = new Set<string>();
+
+  const setActive = (active: boolean): void => {
+    material.color.setHex(active ? 0x06d6a0 : 0x3a86ff);
+    material.opacity = active ? 0.36 : 0.22;
   };
+
+  return { id, mesh, collider, insideIds, setActive };
 }
 
 export function createPlatform(
@@ -505,4 +558,164 @@ export function syncSpringCrate(springCrate: SpringCrate): void {
   positions.setXYZ(0, springCrate.anchorPos.x, springCrate.anchorPos.y, springCrate.anchorPos.z);
   positions.setXYZ(1, topAnchorWorld.x, topAnchorWorld.y, topAnchorWorld.z);
   positions.needsUpdate = true;
+}
+
+export function createPlayer(
+  world: RAPIER.World,
+  rapier: typeof RAPIER,
+  scene: THREE.Scene,
+  id: string,
+  x: number,
+  z: number,
+  speed = 5.5,
+  jumpSpeed = 6.5
+): PlayerEntity {
+  const radius = 0.4;
+  const height = 1.0;
+  const halfHeight = height / 2;
+  const startY = halfHeight;
+
+  const body = world.createRigidBody(
+    rapier.RigidBodyDesc.kinematicPositionBased().setTranslation(x, startY, z)
+  );
+  const colliderDesc = rapier.ColliderDesc.cuboid(radius, halfHeight, radius)
+    .setActiveCollisionTypes(
+      rapier.ActiveCollisionTypes.DEFAULT |
+        rapier.ActiveCollisionTypes.KINEMATIC_FIXED
+    )
+    .setActiveEvents(rapier.ActiveEvents.COLLISION_EVENTS);
+  const collider = world.createCollider(colliderDesc, body);
+
+  const mesh = new THREE.Mesh(
+    new THREE.BoxGeometry(radius * 2, height, radius * 2),
+    new THREE.MeshStandardMaterial({ color: 0x06d6a0 })
+  );
+  mesh.position.set(x, startY, z);
+  mesh.castShadow = true;
+  mesh.receiveShadow = true;
+  scene.add(mesh);
+
+  return {
+    id,
+    mesh,
+    body,
+    collider,
+    speed,
+    jumpSpeed,
+    vy: 0,
+    halfHeight,
+    spawnPos: new THREE.Vector3(x, startY, z),
+  };
+}
+
+export function updatePlayer(
+  player: PlayerEntity,
+  moveInput: { forward: number; right: number; jump: boolean },
+  camera: THREE.Camera,
+  dt: number
+): void {
+  const forwardVec = new THREE.Vector3();
+  camera.getWorldDirection(forwardVec);
+  forwardVec.y = 0;
+  if (forwardVec.lengthSq() > 1e-6) {
+    forwardVec.normalize();
+  } else {
+    forwardVec.set(0, 0, -1);
+  }
+
+  const rightVec = new THREE.Vector3()
+    .crossVectors(forwardVec, new THREE.Vector3(0, 1, 0))
+    .normalize();
+
+  const wishDir = new THREE.Vector3()
+    .addScaledVector(forwardVec, moveInput.forward)
+    .addScaledVector(rightVec, moveInput.right);
+
+  if (wishDir.lengthSq() > 1) {
+    wishDir.normalize();
+  }
+
+  const current = player.body.translation();
+  const isGrounded = current.y <= player.halfHeight + 0.02 && player.vy <= 0;
+
+  if (moveInput.jump && isGrounded) {
+    player.vy = player.jumpSpeed;
+  }
+
+  const riseGravity = 22.0;
+  const fallGravity = 32.0;
+  const activeGravity = player.vy >= 0 ? riseGravity : fallGravity;
+  player.vy -= activeGravity * dt;
+
+  let nextX = current.x + wishDir.x * player.speed * dt;
+  let nextY = current.y + player.vy * dt;
+  let nextZ = current.z + wishDir.z * player.speed * dt;
+
+  const arenaLimit = 18;
+  nextX = Math.max(-arenaLimit, Math.min(arenaLimit, nextX));
+  nextZ = Math.max(-arenaLimit, Math.min(arenaLimit, nextZ));
+
+  if (nextY <= player.halfHeight) {
+    nextY = player.halfHeight;
+    player.vy = 0;
+  }
+
+  player.body.setNextKinematicTranslation({ x: nextX, y: nextY, z: nextZ });
+}
+
+export function syncPlayer(player: PlayerEntity): void {
+  const pos = player.body.translation();
+  player.mesh.position.set(pos.x, pos.y, pos.z);
+}
+
+export function createGoalOrb(
+  world: RAPIER.World,
+  rapier: typeof RAPIER,
+  scene: THREE.Scene,
+  x: number,
+  z: number
+): GoalOrb {
+  const baseY = 0.85;
+  const mesh = new THREE.Mesh(
+    new THREE.OctahedronGeometry(0.42, 0),
+    new THREE.MeshStandardMaterial({
+      color: 0xffd166,
+      emissive: 0xffb703,
+      emissiveIntensity: 0.35,
+    })
+  );
+  mesh.position.set(x, baseY, z);
+  mesh.castShadow = true;
+  scene.add(mesh);
+
+  const sensorCollider = world.createCollider(
+    rapier.ColliderDesc.ball(0.65)
+      .setTranslation(x, baseY, z)
+      .setSensor(true)
+      .setActiveCollisionTypes(
+        rapier.ActiveCollisionTypes.DEFAULT |
+          rapier.ActiveCollisionTypes.KINEMATIC_FIXED
+      )
+      .setActiveEvents(rapier.ActiveEvents.COLLISION_EVENTS)
+  );
+
+  return { mesh, sensorCollider, baseY };
+}
+
+export function relocateGoalOrb(
+  orb: GoalOrb,
+  x: number,
+  z: number
+): void {
+  orb.mesh.position.set(x, orb.baseY, z);
+  orb.sensorCollider.setTranslation({ x, y: orb.baseY, z });
+}
+
+export function updateGoalOrb(orb: GoalOrb, elapsedSec: number): void {
+  orb.mesh.rotation.y = elapsedSec * 2.2;
+  orb.mesh.position.y = orb.baseY + Math.sin(elapsedSec * 3.5) * 0.12;
+}
+
+export function packCollisionGroups(membership: number, filter: number): number {
+  return ((membership & 0xffff) << 16) | (filter & 0xffff);
 }

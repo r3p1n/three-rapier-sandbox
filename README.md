@@ -36,7 +36,7 @@
 * Підключено `RAPIER.EventQueue` і `drainCollisionEvents` у головному циклі для відстеження входу/виходу ящиків (`insideIds`) і візуальної активації зони.
 
 ### Крок 8: Залежна ігрова логіка та кінематична платформа
-* Додано кінематичну платформу `PlatformEntity` (`RigidBodyDesc.kinematicPositionBased()`) із плавним переміщенням через `setNextKinematicTranslation` і дельтою часу `dt`.
+* Додано кінематичну платформу `PlatformEntity` (`RigidBodyDesc.kinematicPositionBased()`) із плавним переміщенням через `setNextKinematicTranslation` і дельту часу `dt`.
 * Підключено залежну умову підйому платформи: вона піднімається, якщо ввімкнено перемикач `pulseSwitch.isOn` або в тригер-зоні `triggerZone.insideIds` є ящики.
 
 ### Крок 9: Скидання стану сцени та живий HUD-лічильник
@@ -58,6 +58,17 @@
   * **`4` (`inspect`)** — перегляд ID, координат або стану об'єкта під курсором у HUD без зміни фізичного світу.
 * Оновлено HUD: додано відображення поточного режиму `Mode` і рядка `Inspect` у режимі інспектора.
 
+### Тема 3: Керований гравець (`WASD` + камера) та збір цілей
+* Додано керованого гравця `PlayerEntity` (`createPlayer`, `updatePlayer`, `syncPlayer`) на базі `kinematicPositionBased` з рухом по площині `XZ` відносно напрямку камери (`WASD` / `ЦФІВ`) і стрибком на `Space` із підсиленою гравітацією для швидкого приземлення.
+* Увімкнено `ActiveCollisionTypes.KINEMATIC_FIXED` та `ActiveEvents.COLLISION_EVENTS`, щоб кінематичний гравець коректно взаємодіяв із сенсорними цілями.
+* Додано сенсорну ціль `GoalOrb` (`createGoalOrb`, `relocateGoalOrb`, `updateGoalOrb`) з обертанням і плавним рухом по висоті: при зборі гравцем збільшується лічильник `Goals` у HUD, а ціль переміщується в нову точку.
+* Оновлено `resetDynamicScene` (`R` / `к`) для повернення гравця на стартову позицію, скидання `Goals` і переміщення цілі назад.
+
+### Тема 4: Фільтрація зіткнень (`CollisionGroups` / бітові маски)
+* Додано `COLLISION_GROUPS` (`FLOOR`, `PLAYER`, `KEY_CRATE`, `NORMAL_CRATE`, `SENSOR`) і хелпер `packCollisionGroups(membership, filter)` для пакування старших 16 біт членства та молодших 16 біт фільтра.
+* Розділено ящики у `spawnCrate` на звичайні (`isKey = false`, `NORMAL_CRATE`) та ключові (`isKey = true`, `KEY_CRATE`, помітніший колір; створюються з `Alt + клік` або кожен 3-й ящик).
+* Налаштовано `createTriggerZone` із фільтром `COLLISION_GROUPS.KEY_CRATE` та безпечною нормалізацією розмірів (`safeWidth`, `safeHeight`, `safeDepth`), щоб сенсор реагував лише на ключові ящики.
+
 ## Структура проєкту
 
 ```text
@@ -68,7 +79,7 @@
 ├── .gitignore
 ├── README.md
 └── src/
-    ├── main.ts        # Ініціалізація сцени, камери, фізики, ToolMode, HUD, подій вводу та render-циклу
-    ├── world.ts       # Підлога, спавн/видалення, перемикач, тригер-зона, платформа, пружина, raycast і синхронізація
+    ├── main.ts        # Ініціалізація сцени, камери, фізики, ToolMode, гравець, HUD, події вводу та render-цикл
+    ├── world.ts       # Підлога, спавн/видалення, перемикач, тригер-зона, платформа, пружина, гравець, ціль і групи зіткнень
     ├── style.css      # Базові стилі для повноекранного canvas
     └── vite-env.d.ts  # Оголошення типів клієнта Vite (CSS-імпорти)

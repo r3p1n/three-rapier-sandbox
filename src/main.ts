@@ -4,7 +4,9 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import RAPIER from '@dimforge/rapier3d-compat';
 import {
   createGhostCrate,
+  createGoalOrb,
   createPlatform,
+  createPlayer,
   createSpringCrate,
   createStaticFloor,
   createSwitch,
@@ -12,11 +14,15 @@ import {
   findHoveredInteractable,
   getPlacementPoint,
   pushEntity,
+  relocateGoalOrb,
   removeEntity,
   setEntityHighlighted,
   spawnCrate,
   syncEntities,
+  syncPlayer,
   syncSpringCrate,
+  updateGoalOrb,
+  updatePlayer,
   type Interactable,
   type PhysicsEntity,
 } from './world';
@@ -94,8 +100,10 @@ async function bootstrap(): Promise<void> {
     scene,
     'zone-1',
     -2.5,
-    1.0,
-    -1.5
+    -1.5,
+    3.0,
+    2.0,
+    3.0
   );
 
   const liftPlatform = createPlatform(
@@ -107,6 +115,10 @@ async function bootstrap(): Promise<void> {
     -2.5
   );
   placementTargets.push(liftPlatform.mesh);
+
+  const player = createPlayer(world, RAPIER, scene, 'player-1', 0, 4.5);
+  const goalOrb = createGoalOrb(world, RAPIER, scene, -3.0, -3.0);
+  let collectedCount = 0;
 
   const halfExtent = 0.5;
   const ghostMesh = createGhostCrate(scene, halfExtent);
@@ -130,6 +142,7 @@ async function bootstrap(): Promise<void> {
 
   const raycaster = new THREE.Raycaster();
   const pointer = new THREE.Vector2();
+  const pressedKeys = new Set<string>();
   let hoveredInteractable: Interactable | null = null;
   let hoveredEntity: PhysicsEntity | null = null;
   let activeMode: ToolMode = 'build';
@@ -142,11 +155,12 @@ async function bootstrap(): Promise<void> {
     const platformY = liftPlatform.body.translation().y.toFixed(2);
     const parts = [
       `Mode: ${activeMode.toUpperCase()} [1-4]`,
+      `Goals: ${collectedCount}`,
       `Crates: ${entities.length}`,
       `In Zone (${triggerZone.id}): ${triggerZone.insideIds.size}`,
       `Switch (${pulseSwitch.id}): ${pulseSwitch.isOn ? 'ON' : 'OFF'}`,
       `Platform Y: ${platformY}m`,
-      `[R] Reset`,
+      `[WASD + Space] Move | [R] Reset`,
     ];
 
     if (activeMode === 'inspect') {
@@ -298,6 +312,20 @@ async function bootstrap(): Promise<void> {
       removeEntity(world, scene, crate, entities, placementTargets);
     }
 
+    player.body.setNextKinematicTranslation({
+      x: player.spawnPos.x,
+      y: player.spawnPos.y,
+      z: player.spawnPos.z,
+    });
+    player.body.setTranslation(
+      { x: player.spawnPos.x, y: player.spawnPos.y, z: player.spawnPos.z },
+      true
+    );
+    player.vy = 0;
+
+    collectedCount = 0;
+    relocateGoalOrb(goalOrb, -3.0, -3.0);
+
     pulseSwitch.resetState();
     triggerZone.insideIds.clear();
     triggerZone.setActive(false);
@@ -305,15 +333,16 @@ async function bootstrap(): Promise<void> {
 
     crateCounter = 1;
     registerCrate(
-      spawnCrate(world, RAPIER, scene, `crate-${crateCounter++}`, 0, 3, 0)
+      spawnCrate(world, RAPIER, scene, `crate-${crateCounter++}`, 0, 3, 0, halfExtent, false)
     );
     registerCrate(
-      spawnCrate(world, RAPIER, scene, `crate-${crateCounter++}`, 0.35, 5.5, 0.2)
+      spawnCrate(world, RAPIER, scene, `crate-${crateCounter++}`, 0.35, 5.5, 0.2, halfExtent, true)
     );
     registerCrate(
-      spawnCrate(world, RAPIER, scene, `crate-${crateCounter++}`, -2, 0.6, 1)
+      spawnCrate(world, RAPIER, scene, `crate-${crateCounter++}`, -2, 0.6, 1, halfExtent, false)
     );
 
+    syncPlayer(player);
     syncSpringCrate(springCrate);
     renderHud();
   }
@@ -387,6 +416,8 @@ async function bootstrap(): Promise<void> {
     const point = getPlacementPoint(raycaster, pointer, camera, placementTargets);
     if (!point) return;
 
+    const isKey = event.altKey || crateCounter % 3 === 0;
+
     const newCrate = spawnCrate(
       world,
       RAPIER,
@@ -395,7 +426,8 @@ async function bootstrap(): Promise<void> {
       point.x,
       point.y + halfExtent + 0.05,
       point.z,
-      halfExtent
+      halfExtent,
+      isKey
     );
 
     registerCrate(newCrate);
@@ -403,6 +435,11 @@ async function bootstrap(): Promise<void> {
 
   window.addEventListener('keydown', (event) => {
     const keyLower = event.key.toLowerCase();
+    pressedKeys.add(keyLower);
+
+    if (event.code === 'Space') {
+      event.preventDefault();
+    }
 
     if (event.key === '1') {
       setMode('build');
@@ -442,6 +479,10 @@ async function bootstrap(): Promise<void> {
     removeTargetCrate(hoveredEntity, event.shiftKey);
   });
 
+  window.addEventListener('keyup', (event) => {
+    pressedKeys.delete(event.key.toLowerCase());
+  });
+
   window.addEventListener('resize', () => {
     camera.aspect = window.innerWidth / window.innerHeight;
     camera.updateProjectionMatrix();
@@ -473,6 +514,16 @@ async function bootstrap(): Promise<void> {
       z: liftPlatform.baseZ,
     });
 
+    const forward =
+      (pressedKeys.has('w') || pressedKeys.has('ц') ? 1 : 0) -
+      (pressedKeys.has('s') || pressedKeys.has('і') ? 1 : 0);
+    const right =
+      (pressedKeys.has('d') || pressedKeys.has('в') ? 1 : 0) -
+      (pressedKeys.has('a') || pressedKeys.has('ф') ? 1 : 0);
+    const jump = pressedKeys.has(' ');
+
+    updatePlayer(player, { forward, right, jump }, camera, dt);
+
     eventQueue.clear();
     world.step(eventQueue);
 
@@ -480,6 +531,19 @@ async function bootstrap(): Promise<void> {
     liftPlatform.mesh.position.set(actualPos.x, actualPos.y, actualPos.z);
 
     eventQueue.drainCollisionEvents((handle1, handle2, started) => {
+      if (
+        started &&
+        ((handle1 === player.collider.handle &&
+          handle2 === goalOrb.sensorCollider.handle) ||
+          (handle2 === player.collider.handle &&
+            handle1 === goalOrb.sensorCollider.handle))
+      ) {
+        collectedCount += 1;
+        const nextX = Number(((Math.random() * 2 - 1) * 7).toFixed(1));
+        const nextZ = Number(((Math.random() * 2 - 1) * 7).toFixed(1));
+        relocateGoalOrb(goalOrb, nextX, nextZ);
+      }
+
       const zoneHandle = triggerZone.collider.handle;
 
       let otherHandle: number | null = null;
@@ -506,7 +570,9 @@ async function bootstrap(): Promise<void> {
     });
 
     syncEntities(entities);
+    syncPlayer(player);
     syncSpringCrate(springCrate);
+    updateGoalOrb(goalOrb, now / 1000);
     controls.update();
     renderHud();
 
