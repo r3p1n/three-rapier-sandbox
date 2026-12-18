@@ -1,5 +1,9 @@
 import * as THREE from 'three';
 import type RAPIER from '@dimforge/rapier3d-compat';
+import type { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
+
+export const CHUNK_SIZE = 12;
+export type CameraMode = 'orbit' | 'follow';
 
 export const COLLISION_GROUPS = {
   FLOOR: 1 << 0,
@@ -149,6 +153,29 @@ export interface LevelRuntime {
   interactables: Interactable[];
 }
 
+export interface ChunkCrateSpec {
+  id: string;
+  x: number;
+  y: number;
+  z: number;
+  halfExtent: number;
+  isKey: boolean;
+}
+
+export interface WorldChunk {
+  key: string;
+  cx: number;
+  cz: number;
+  crates: PhysicsEntity[];
+  markers: THREE.Object3D[];
+}
+
+export interface PlayerInput {
+  forward: number;
+  right: number;
+  jump: boolean;
+}
+
 export const LEVEL_BLUEPRINTS: Record<string, LevelBlueprint> = {
   'arena-1': {
     id: 'arena-1',
@@ -222,6 +249,12 @@ function disposeObject3D(object: THREE.Object3D, scene: THREE.Scene): void {
       }
     }
   });
+}
+
+function hashChunkSeed(cx: number, cz: number, seed: number): number {
+  let h = (cx * 374761393 + cz * 668265263 + seed * 1442695041) | 0;
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  return (h ^ (h >>> 16)) >>> 0;
 }
 
 export function createStaticFloor(
@@ -762,10 +795,13 @@ export function createPlayer(
 
 export function updatePlayer(
   player: PlayerEntity,
-  moveInput: { forward: number; right: number; jump: boolean },
-  camera: THREE.Camera,
-  dt: number
+  input: PlayerInput,
+  camera: THREE.PerspectiveCamera,
+  dt: number,
+  maxRadius = 18
 ): void {
+  const current = player.body.translation();
+
   const forwardVec = new THREE.Vector3();
   camera.getWorldDirection(forwardVec);
   forwardVec.y = 0;
@@ -776,43 +812,61 @@ export function updatePlayer(
   }
 
   const rightVec = new THREE.Vector3()
-    .crossVectors(forwardVec, new THREE.Vector3(0, 1, 0))
+    .crossVectors(forwardVec, THREE.Object3D.DEFAULT_UP)
     .normalize();
 
-  const wishDir = new THREE.Vector3()
-    .addScaledVector(forwardVec, moveInput.forward)
-    .addScaledVector(rightVec, moveInput.right);
+  const moveDir = new THREE.Vector3()
+    .addScaledVector(forwardVec, input.forward)
+    .addScaledVector(rightVec, input.right);
 
-  if (wishDir.lengthSq() > 1) {
-    wishDir.normalize();
+  if (moveDir.lengthSq() > 1e-6) {
+    moveDir.normalize();
   }
 
-  const current = player.body.translation();
-  const isGrounded = current.y <= player.halfHeight + 0.02 && player.vy <= 0;
+  const speed = 6.5;
+  const floorY = player.halfHeight + 0.05;
+  const isGrounded = current.y <= floorY + 0.06 && player.vy <= 0.01;
 
-  if (moveInput.jump && isGrounded) {
-    player.vy = player.jumpSpeed;
+  if (input.jump && isGrounded) {
+    player.vy = 7.2;
   }
 
-  const riseGravity = 22.0;
-  const fallGravity = 32.0;
-  const activeGravity = player.vy >= 0 ? riseGravity : fallGravity;
-  player.vy -= activeGravity * dt;
+  const gravityAccel = player.vy < 0 ? -24.0 : -14.0;
+  player.vy += gravityAccel * dt;
 
-  let nextX = current.x + wishDir.x * player.speed * dt;
+  let nextX = current.x + moveDir.x * speed * dt;
   let nextY = current.y + player.vy * dt;
-  let nextZ = current.z + wishDir.z * player.speed * dt;
+  let nextZ = current.z + moveDir.z * speed * dt;
 
-  const arenaLimit = 18;
-  nextX = Math.max(-arenaLimit, Math.min(arenaLimit, nextX));
-  nextZ = Math.max(-arenaLimit, Math.min(arenaLimit, nextZ));
-
-  if (nextY <= player.halfHeight) {
-    nextY = player.halfHeight;
+  if (nextY < floorY) {
+    nextY = floorY;
     player.vy = 0;
   }
 
-  player.body.setNextKinematicTranslation({ x: nextX, y: nextY, z: nextZ });
+  if (Number.isFinite(maxRadius)) {
+    nextX = THREE.MathUtils.clamp(nextX, -maxRadius, maxRadius);
+    nextZ = THREE.MathUtils.clamp(nextZ, -maxRadius, maxRadius);
+  }
+
+  player.body.setNextKinematicTranslation({
+    x: nextX,
+    y: nextY,
+    z: nextZ,
+  });
+
+  if (moveDir.lengthSq() > 1e-6) {
+    const yaw = Math.atan2(moveDir.x, moveDir.z);
+    const quat = new THREE.Quaternion().setFromAxisAngle(
+      THREE.Object3D.DEFAULT_UP,
+      yaw
+    );
+    player.body.setNextKinematicRotation({
+      x: quat.x,
+      y: quat.y,
+      z: quat.z,
+      w: quat.w,
+    });
+  }
 }
 
 export function syncPlayer(player: PlayerEntity): void {
@@ -1059,4 +1113,148 @@ export function buildLevel(
     placementTargets,
     interactables,
   };
+}
+
+export function getChunkKey(cx: number, cz: number): string {
+  return `${cx},${cz}`;
+}
+
+export function worldToChunkCoord(value: number, chunkSize = CHUNK_SIZE): number {
+  return Math.floor(value / chunkSize);
+}
+
+export function generateChunkSpecs(
+  cx: number,
+  cz: number,
+  seed = 1337,
+  chunkSize = CHUNK_SIZE
+): ChunkCrateSpec[] {
+  const rngState = hashChunkSeed(cx, cz, seed);
+  const count = (rngState % 3) + 1; // 1..3 ящики на чанк
+  const baseX = cx * chunkSize + chunkSize * 0.5;
+  const baseZ = cz * chunkSize + chunkSize * 0.5;
+
+  const specs: ChunkCrateSpec[] = [];
+  for (let i = 0; i < count; i++) {
+    const localSeed = hashChunkSeed(cx + i * 17, cz - i * 31, seed);
+    const offsetX = (((localSeed % 1000) / 1000) - 0.5) * (chunkSize * 0.55);
+    const offsetZ = ((((localSeed >>> 10) % 1000) / 1000) - 0.5) * (chunkSize * 0.55);
+    const isKey = i === 0 && (localSeed % 4 === 0);
+
+    specs.push({
+      id: `chunk-${cx}_${cz}-crate-${i}`,
+      x: baseX + offsetX,
+      y: 1.2 + i * 1.1,
+      z: baseZ + offsetZ,
+      halfExtent: 0.5,
+      isKey,
+    });
+  }
+
+  return specs;
+}
+
+export function spawnWorldChunk(
+  world: RAPIER.World,
+  rapier: typeof RAPIER,
+  scene: THREE.Scene,
+  cx: number,
+  cz: number,
+  seed = 1337,
+  chunkSize = CHUNK_SIZE
+): WorldChunk {
+  const key = getChunkKey(cx, cz);
+  const specs = generateChunkSpecs(cx, cz, seed, chunkSize);
+  const crates: PhysicsEntity[] = [];
+  const markers: THREE.Object3D[] = [];
+
+  // Тонка рамка межі чанка на підлозі для орієнтації
+  const borderGeo = new THREE.EdgesGeometry(
+    new THREE.BoxGeometry(chunkSize, 0.04, chunkSize)
+  );
+  const borderMat = new THREE.LineBasicMaterial({
+    color: 0x3a86ff,
+    transparent: true,
+    opacity: 0.25,
+  });
+  const border = new THREE.LineSegments(borderGeo, borderMat);
+  border.position.set(
+    cx * chunkSize + chunkSize * 0.5,
+    0.02,
+    cz * chunkSize + chunkSize * 0.5
+  );
+  scene.add(border);
+  markers.push(border);
+
+  for (const spec of specs) {
+    const crate = spawnCrate(
+      world,
+      rapier,
+      scene,
+      spec.id,
+      spec.x,
+      spec.y,
+      spec.z,
+      spec.halfExtent,
+      spec.isKey
+    );
+    crates.push(crate);
+  }
+
+  return { key, cx, cz, crates, markers };
+}
+
+export function unloadWorldChunk(
+  world: RAPIER.World,
+  scene: THREE.Scene,
+  chunk: WorldChunk
+): void {
+  for (const crate of chunk.crates) {
+    if (world.bodies.contains(crate.body.handle)) {
+      world.removeRigidBody(crate.body);
+    }
+    scene.remove(crate.mesh);
+    crate.mesh.geometry.dispose();
+    if (Array.isArray(crate.mesh.material)) {
+      crate.mesh.material.forEach((m) => m.dispose());
+    } else {
+      crate.mesh.material.dispose();
+    }
+  }
+
+  for (const marker of chunk.markers) {
+    scene.remove(marker);
+    marker.traverse((obj) => {
+      if (obj instanceof THREE.LineSegments) {
+        obj.geometry.dispose();
+        if (Array.isArray(obj.material)) {
+          obj.material.forEach((m) => m.dispose());
+        } else {
+          obj.material.dispose();
+        }
+      }
+    });
+  }
+}
+
+export function updateFollowCamera(
+  camera: THREE.PerspectiveCamera,
+  controls: OrbitControls,
+  playerPos: { x: number; y: number; z: number },
+  prevTarget: THREE.Vector3,
+  dt: number,
+  smoothness = 6
+): void {
+  const desiredTarget = new THREE.Vector3(
+    playerPos.x,
+    playerPos.y + 1.0,
+    playerPos.z
+  );
+  const alpha = 1 - Math.exp(-smoothness * dt);
+  const nextTarget = prevTarget.clone().lerp(desiredTarget, alpha);
+  const delta = nextTarget.clone().sub(controls.target);
+
+  controls.target.copy(nextTarget);
+  camera.position.add(delta);
+  prevTarget.copy(nextTarget);
 }

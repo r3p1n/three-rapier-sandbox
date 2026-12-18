@@ -4,12 +4,14 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import RAPIER from '@dimforge/rapier3d-compat';
 import {
   buildLevel,
+  CHUNK_SIZE,
   createGhostCrate,
   createGoalOrb,
   createPlayer,
   createStaticFloor,
   destroyLevel,
   findHoveredInteractable,
+  getChunkKey,
   getPlacementPoint,
   LEVEL_BLUEPRINTS,
   pushEntity,
@@ -18,16 +20,22 @@ import {
   serializeSceneState,
   setEntityHighlighted,
   spawnCrate,
+  spawnWorldChunk,
   syncEntities,
   syncPlayer,
   syncSpringCrate,
+  unloadWorldChunk,
+  updateFollowCamera,
   updateGoalOrb,
   updatePlayer,
+  worldToChunkCoord,
+  type CameraMode,
   type Interactable,
   type LevelBlueprint,
   type LevelRuntime,
   type PhysicsEntity,
   type SerializedSceneState,
+  type WorldChunk,
 } from './world';
 
 type ToolMode = 'build' | 'push' | 'erase' | 'inspect';
@@ -38,6 +46,8 @@ interface ExtendedSaveState extends SerializedSceneState {
 
 const SAVE_STORAGE_KEY = 'three-rapier-sandbox-save-v1';
 const LEVEL_ORDER = Object.keys(LEVEL_BLUEPRINTS);
+const CHUNK_SEED = 1337;
+const CHUNK_VIEW_RADIUS = 1;
 
 async function bootstrap(): Promise<void> {
   await RAPIER.init();
@@ -53,7 +63,7 @@ async function bootstrap(): Promise<void> {
     60,
     window.innerWidth / window.innerHeight,
     0.1,
-    200
+    250
   );
   camera.position.set(6, 5, 8);
 
@@ -76,7 +86,7 @@ async function bootstrap(): Promise<void> {
   dirLight.shadow.mapSize.set(1024, 1024);
   scene.add(dirLight);
 
-  const gridHelper = new THREE.GridHelper(40, 40, 0x4a4e69, 0x222436);
+  const gridHelper = new THREE.GridHelper(120, 120, 0x4a4e69, 0x222436);
   gridHelper.position.y = 0.002;
   scene.add(gridHelper);
 
@@ -116,11 +126,23 @@ async function bootstrap(): Promise<void> {
   hudButtonsRow.style.gap = '8px';
   hudContainer.appendChild(hudButtonsRow);
 
+  const cameraBtn = document.createElement('button');
+  cameraBtn.type = 'button';
+  cameraBtn.textContent = 'Cam: ORBIT (V)';
+  cameraBtn.style.cursor = 'pointer';
+  hudButtonsRow.appendChild(cameraBtn);
+
   const levelBtn = document.createElement('button');
   levelBtn.type = 'button';
   levelBtn.textContent = 'Next Level (Tab)';
   levelBtn.style.cursor = 'pointer';
   hudButtonsRow.appendChild(levelBtn);
+
+  const chunkBtn = document.createElement('button');
+  chunkBtn.type = 'button';
+  chunkBtn.textContent = 'Chunks: ON';
+  chunkBtn.style.cursor = 'pointer';
+  hudButtonsRow.appendChild(chunkBtn);
 
   const saveBtn = document.createElement('button');
   saveBtn.type = 'button';
@@ -143,6 +165,8 @@ async function bootstrap(): Promise<void> {
   let hoveredInteractable: Interactable | null = null;
   let hoveredEntity: PhysicsEntity | null = null;
   let activeMode: ToolMode = 'build';
+  let cameraMode: CameraMode = 'orbit';
+  const followTarget = controls.target.clone();
   let inspectInfo = 'none';
   let downX = 0;
   let downY = 0;
@@ -150,14 +174,45 @@ async function bootstrap(): Promise<void> {
   let levelIndex = 0;
   let levelRuntime: LevelRuntime;
 
+  const activeChunks = new Map<string, WorldChunk>();
+  let chunkStreamingEnabled = true;
+  let lastPlayerChunk = { cx: Number.NaN, cz: Number.NaN };
+
+  function getAllEntities(): PhysicsEntity[] {
+    const chunkCrates: PhysicsEntity[] = [];
+    for (const chunk of activeChunks.values()) {
+      chunkCrates.push(...chunk.crates);
+    }
+    return [...levelRuntime.crates, ...chunkCrates];
+  }
+
+  function syncCameraButton(): void {
+    cameraBtn.textContent = `Cam: ${cameraMode.toUpperCase()} (V)`;
+  }
+
+  function setCameraMode(nextMode: CameraMode): void {
+    cameraMode = nextMode;
+    if (cameraMode === 'follow') {
+      const p = player.body.translation();
+      followTarget.set(p.x, p.y + 1.0, p.z);
+    }
+    syncCameraButton();
+    renderHud();
+  }
+
   function renderHud(): void {
     const platformY = levelRuntime.platform.body.translation().y.toFixed(2);
     const dynamicCount = levelRuntime.crates.filter(
       (c) => c.id !== levelRuntime.springCrate.crate.id
     ).length;
+    const pPos = player.body.translation();
+    const cx = worldToChunkCoord(pPos.x, CHUNK_SIZE);
+    const cz = worldToChunkCoord(pPos.z, CHUNK_SIZE);
 
     const parts = [
-      `Level: ${levelRuntime.blueprint.id} (${levelRuntime.blueprint.name}) [Tab]`,
+      `Cam: ${cameraMode.toUpperCase()} [V]`,
+      `Level: ${levelRuntime.blueprint.id} [Tab]`,
+      `Chunk: (${cx},${cz}) [${chunkStreamingEnabled ? activeChunks.size : 'OFF'}]`,
       `Mode: ${activeMode.toUpperCase()} [1-4]`,
       `Goals: ${collectedCount}`,
       `Crates: ${dynamicCount}`,
@@ -190,7 +245,115 @@ async function bootstrap(): Promise<void> {
     });
   }
 
+  function unregisterChunkCrate(crate: PhysicsEntity): void {
+    if (hoveredEntity === crate) {
+      hoveredEntity = null;
+      hoveredInteractable = null;
+    }
+
+    const targetIdx = levelRuntime.placementTargets.indexOf(crate.mesh);
+    if (targetIdx !== -1) {
+      levelRuntime.placementTargets.splice(targetIdx, 1);
+    }
+
+    const interactableIdx = levelRuntime.interactables.findIndex(
+      (item) => item.mesh === crate.mesh
+    );
+    if (interactableIdx !== -1) {
+      levelRuntime.interactables.splice(interactableIdx, 1);
+    }
+
+    levelRuntime.triggerZone.insideIds.delete(crate.id);
+    levelRuntime.triggerZone.setActive(
+      levelRuntime.triggerZone.insideIds.size > 0
+    );
+  }
+
+  function clearAllChunks(): void {
+    for (const chunk of activeChunks.values()) {
+      for (const crate of chunk.crates) {
+        unregisterChunkCrate(crate);
+      }
+      unloadWorldChunk(world, scene, chunk);
+    }
+    activeChunks.clear();
+    lastPlayerChunk = { cx: Number.NaN, cz: Number.NaN };
+  }
+
+  function syncChunksAroundPlayer(force = false): void {
+    if (!levelRuntime) return;
+
+    if (!chunkStreamingEnabled) {
+      if (activeChunks.size > 0) {
+        clearAllChunks();
+      }
+      return;
+    }
+
+    const pos = player.body.translation();
+    const centerX = worldToChunkCoord(pos.x, CHUNK_SIZE);
+    const centerZ = worldToChunkCoord(pos.z, CHUNK_SIZE);
+
+    if (
+      !force &&
+      centerX === lastPlayerChunk.cx &&
+      centerZ === lastPlayerChunk.cz
+    ) {
+      return;
+    }
+
+    lastPlayerChunk = { cx: centerX, cz: centerZ };
+
+    const desiredKeys = new Set<string>();
+    for (let dz = -CHUNK_VIEW_RADIUS; dz <= CHUNK_VIEW_RADIUS; dz++) {
+      for (let dx = -CHUNK_VIEW_RADIUS; dx <= CHUNK_VIEW_RADIUS; dx++) {
+        desiredKeys.add(getChunkKey(centerX + dx, centerZ + dz));
+      }
+    }
+
+    for (const [key, chunk] of activeChunks.entries()) {
+      if (desiredKeys.has(key)) continue;
+      for (const crate of chunk.crates) {
+        unregisterChunkCrate(crate);
+      }
+      unloadWorldChunk(world, scene, chunk);
+      activeChunks.delete(key);
+    }
+
+    for (let dz = -CHUNK_VIEW_RADIUS; dz <= CHUNK_VIEW_RADIUS; dz++) {
+      for (let dx = -CHUNK_VIEW_RADIUS; dx <= CHUNK_VIEW_RADIUS; dx++) {
+        const cx = centerX + dx;
+        const cz = centerZ + dz;
+        const key = getChunkKey(cx, cz);
+        if (activeChunks.has(key)) continue;
+
+        const chunk = spawnWorldChunk(
+          world,
+          RAPIER,
+          scene,
+          cx,
+          cz,
+          CHUNK_SEED,
+          CHUNK_SIZE
+        );
+        activeChunks.set(key, chunk);
+
+        for (const crate of chunk.crates) {
+          levelRuntime.placementTargets.push(crate.mesh);
+          levelRuntime.interactables.push({
+            id: crate.id,
+            mesh: crate.mesh,
+            setHighlighted: (highlighted) =>
+              setEntityHighlighted(crate, highlighted),
+            onInteract: () => pushEntity(crate, 1.5, 5.0, -1.0),
+          });
+        }
+      }
+    }
+  }
+
   function updateHoverState(shiftPressed: boolean): void {
+    const allEntities = getAllEntities();
     const nextInteractable = findHoveredInteractable(
       raycaster,
       pointer,
@@ -204,9 +367,8 @@ async function bootstrap(): Promise<void> {
     }
 
     hoveredEntity = hoveredInteractable
-      ? levelRuntime.crates.find(
-          (item) => item.mesh === hoveredInteractable?.mesh
-        ) ?? null
+      ? allEntities.find((item) => item.mesh === hoveredInteractable?.mesh) ??
+        null
       : null;
 
     const isInteractingWithHovered =
@@ -281,13 +443,40 @@ async function bootstrap(): Promise<void> {
       levelRuntime.triggerZone.insideIds.size > 0
     );
 
-    removeEntity(
-      world,
-      scene,
-      targetToRemove,
-      levelRuntime.crates,
-      levelRuntime.placementTargets
-    );
+    const isChunkCrate = [...activeChunks.values()].some((chunk) => {
+      const idx = chunk.crates.indexOf(targetToRemove);
+      if (idx === -1) return false;
+      chunk.crates.splice(idx, 1);
+      return true;
+    });
+
+    if (isChunkCrate) {
+      const targetIdx = levelRuntime.placementTargets.indexOf(
+        targetToRemove.mesh
+      );
+      if (targetIdx !== -1) {
+        levelRuntime.placementTargets.splice(targetIdx, 1);
+      }
+      if (world.bodies.contains(targetToRemove.body.handle)) {
+        world.removeRigidBody(targetToRemove.body);
+      }
+      scene.remove(targetToRemove.mesh);
+      targetToRemove.mesh.geometry.dispose();
+      if (Array.isArray(targetToRemove.mesh.material)) {
+        targetToRemove.mesh.material.forEach((m) => m.dispose());
+      } else {
+        targetToRemove.mesh.material.dispose();
+      }
+    } else {
+      removeEntity(
+        world,
+        scene,
+        targetToRemove,
+        levelRuntime.crates,
+        levelRuntime.placementTargets
+      );
+    }
+
     updateHoverState(shiftPressed);
   }
 
@@ -295,6 +484,8 @@ async function bootstrap(): Promise<void> {
     blueprint: LevelBlueprint,
     options?: { keepScore?: boolean }
   ): void {
+    clearAllChunks();
+
     if (levelRuntime) {
       destroyLevel(world, scene, levelRuntime);
     }
@@ -338,6 +529,14 @@ async function bootstrap(): Promise<void> {
     );
     player.vy = 0;
 
+    if (cameraMode === 'follow') {
+      followTarget.set(
+        blueprint.playerSpawn.x,
+        blueprint.playerSpawn.y + 1.0,
+        blueprint.playerSpawn.z
+      );
+    }
+
     if (!options?.keepScore) {
       collectedCount = 0;
     }
@@ -346,7 +545,8 @@ async function bootstrap(): Promise<void> {
     crateCounter = blueprint.crates.length + 1;
     eventQueue.clear();
 
-    syncEntities(levelRuntime.crates);
+    syncChunksAroundPlayer(true);
+    syncEntities(getAllEntities());
     syncPlayer(player);
     syncSpringCrate(levelRuntime.springCrate);
     renderHud();
@@ -443,6 +643,14 @@ async function bootstrap(): Promise<void> {
     );
     player.vy = snapshot.player.vy;
 
+    if (cameraMode === 'follow') {
+      followTarget.set(
+        snapshot.player.x,
+        snapshot.player.y + 1.0,
+        snapshot.player.z
+      );
+    }
+
     relocateGoalOrb(goalOrb, snapshot.goal.x, snapshot.goal.z);
 
     for (const crateState of snapshot.crates) {
@@ -463,15 +671,27 @@ async function bootstrap(): Promise<void> {
       registerCrate(restored);
     }
 
-    syncEntities(levelRuntime.crates);
+    syncEntities(getAllEntities());
     syncPlayer(player);
     syncSpringCrate(levelRuntime.springCrate);
     saveStatus = `loaded ${blueprint.id} (${snapshot.crates.length})`;
     renderHud();
   }
 
+  cameraBtn.addEventListener('click', () => {
+    setCameraMode(cameraMode === 'orbit' ? 'follow' : 'orbit');
+  });
+
   levelBtn.addEventListener('click', () => {
     switchToNextLevel();
+  });
+
+  chunkBtn.addEventListener('click', () => {
+    chunkStreamingEnabled = !chunkStreamingEnabled;
+    chunkBtn.textContent = `Chunks: ${chunkStreamingEnabled ? 'ON' : 'OFF'}`;
+    syncChunksAroundPlayer(true);
+    updateHoverState(false);
+    renderHud();
   });
 
   saveBtn.addEventListener('click', () => {
@@ -483,6 +703,7 @@ async function bootstrap(): Promise<void> {
     updateHoverState(false);
   });
 
+  syncCameraButton();
   applyBlueprint(LEVEL_BLUEPRINTS[LEVEL_ORDER[levelIndex]]);
 
   function updatePointer(clientX: number, clientY: number): void {
@@ -493,7 +714,7 @@ async function bootstrap(): Promise<void> {
 
   function findEntityByColliderHandle(handle: number): PhysicsEntity | null {
     return (
-      levelRuntime.crates.find(
+      getAllEntities().find(
         (item) =>
           item.body.numColliders() > 0 && item.body.collider(0).handle === handle
       ) ?? null
@@ -582,6 +803,12 @@ async function bootstrap(): Promise<void> {
       event.preventDefault();
     }
 
+    if (keyLower === 'v' || keyLower === 'м') {
+      event.preventDefault();
+      setCameraMode(cameraMode === 'orbit' ? 'follow' : 'orbit');
+      return;
+    }
+
     if (event.code === 'Tab') {
       switchToNextLevel();
       return;
@@ -664,8 +891,7 @@ async function bootstrap(): Promise<void> {
     const dt = Math.min((now - lastTime) / 1000, 0.05);
     lastTime = now;
 
-    const { platform, switchEntity, triggerZone, springCrate, crates } =
-      levelRuntime;
+    const { platform, switchEntity, triggerZone, springCrate } = levelRuntime;
 
     const shouldRaise = switchEntity.isOn || triggerZone.insideIds.size > 0;
     const targetY = shouldRaise ? platform.maxY : platform.minY;
@@ -691,10 +917,13 @@ async function bootstrap(): Promise<void> {
       (pressedKeys.has('a') || pressedKeys.has('ф') ? 1 : 0);
     const jump = pressedKeys.has(' ');
 
-    updatePlayer(player, { forward, right, jump }, camera, dt);
+    const playerMaxRadius = chunkStreamingEnabled ? CHUNK_SIZE * 6 : 18;
+    updatePlayer(player, { forward, right, jump }, camera, dt, playerMaxRadius);
 
     eventQueue.clear();
     world.step(eventQueue);
+
+    syncChunksAroundPlayer(false);
 
     const actualPos = platform.body.translation();
     platform.mesh.position.set(actualPos.x, actualPos.y, actualPos.z);
@@ -738,10 +967,21 @@ async function bootstrap(): Promise<void> {
       triggerZone.setActive(triggerZone.insideIds.size > 0);
     });
 
-    syncEntities(crates);
+    syncEntities(getAllEntities());
     syncPlayer(player);
     syncSpringCrate(springCrate);
     updateGoalOrb(goalOrb, now / 1000);
+
+    const pPos = player.body.translation();
+    gridHelper.position.x =
+      Math.floor(pPos.x / CHUNK_SIZE) * CHUNK_SIZE + CHUNK_SIZE * 0.5;
+    gridHelper.position.z =
+      Math.floor(pPos.z / CHUNK_SIZE) * CHUNK_SIZE + CHUNK_SIZE * 0.5;
+
+    if (cameraMode === 'follow') {
+      updateFollowCamera(camera, controls, pPos, followTarget, dt);
+    }
+
     controls.update();
     renderHud();
 

@@ -78,6 +78,16 @@
 * Додано `buildLevel` і `destroyLevel` у `src/world.ts` із коректним видаленням `ImpulseJoint`, `RigidBody`, `Collider` і звільненням GPU-ресурсів `THREE.Mesh` / `THREE.Line`.
 * Реалізовано перемикання рівнів (`Tab` і кнопка **Next Level** у HUD) та збереження активного `levelId` у знімку стану сцени.
 
+### Тема 7: Стрімінг чанків світу навколо гравця (Procedural Chunk Grid)
+* Додано детермінований генератор чанків (`CHUNK_SIZE`, `generateChunkSpecs`, `spawnWorldChunk`, `unloadWorldChunk`) на базі координат `(cx, cz)` та фіксованого `seed`.
+* Підключено диференціальне оновлення `activeChunks` у `src/main.ts` (`syncChunksAroundPlayer` із `CHUNK_VIEW_RADIUS = 1`) та перемикач **Chunks: ON/OFF** у HUD.
+* При вивантаженні чанків коректно прибираються їхні меші та тіла з `placementTargets`, `interactables` і `triggerZone.insideIds`.
+
+### Тема 8: Режими камери (`Orbit` / `Follow`) та узгодження меж руху
+* Додано перемикач режимів камери `CameraMode` (`orbit` / `follow`) через клавішу **`V` / `М`** та кнопку в HUD.
+* Реалізовано плавне супроводження камери `updateFollowCamera` без конфліктів з `OrbitControls` і без різкого стрибка при перемиканні.
+* Узгоджено радіус обмеження руху гравця в `updatePlayer` із активним стрімінгом чанків та додано зсув `gridHelper` кроками `CHUNK_SIZE` за позицією гравця.
+
 ## Структура проєкту
 
 ```text
