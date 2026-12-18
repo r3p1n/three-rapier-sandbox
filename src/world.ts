@@ -20,6 +20,8 @@ export interface PhysicsEntity {
   id: string;
   mesh: THREE.Mesh;
   body: RAPIER.RigidBody;
+  isKey: boolean;
+  halfExtent: number;
 }
 
 export interface SwitchEntity extends Interactable {
@@ -70,6 +72,156 @@ export interface GoalOrb {
   mesh: THREE.Mesh;
   sensorCollider: RAPIER.Collider;
   baseY: number;
+}
+
+export interface SerializedCrateState {
+  id: string;
+  isKey: boolean;
+  halfExtent: number;
+  translation: { x: number; y: number; z: number };
+  rotation: { x: number; y: number; z: number; w: number };
+  linvel: { x: number; y: number; z: number };
+  angvel: { x: number; y: number; z: number };
+}
+
+export interface SerializedSceneState {
+  version: 1;
+  savedAt: string;
+  crateCounter: number;
+  collectedCount: number;
+  switchOn: boolean;
+  player: {
+    x: number;
+    y: number;
+    z: number;
+    vy: number;
+  };
+  goal: {
+    x: number;
+    z: number;
+  };
+  crates: SerializedCrateState[];
+}
+
+export interface LevelCrateSpec {
+  id: string;
+  x: number;
+  y: number;
+  z: number;
+  halfExtent?: number;
+  isKey?: boolean;
+}
+
+export interface LevelBlueprint {
+  id: string;
+  name: string;
+  playerSpawn: { x: number; y: number; z: number };
+  goalSpawn: { x: number; z: number };
+  switchSpec: { id: string; x: number; z: number };
+  triggerSpec: {
+    id: string;
+    x: number;
+    z: number;
+    width: number;
+    height: number;
+    depth: number;
+  };
+  platformSpec: { id: string; x: number; z: number };
+  springSpec: {
+    id: string;
+    anchor: { x: number; y: number; z: number };
+    restLength: number;
+    stiffness: number;
+    damping: number;
+    halfExtent: number;
+  };
+  crates: LevelCrateSpec[];
+}
+
+export interface LevelRuntime {
+  blueprint: LevelBlueprint;
+  switchEntity: SwitchEntity;
+  triggerZone: TriggerZone;
+  platform: PlatformEntity;
+  springCrate: SpringCrate;
+  crates: PhysicsEntity[];
+  placementTargets: THREE.Object3D[];
+  interactables: Interactable[];
+}
+
+export const LEVEL_BLUEPRINTS: Record<string, LevelBlueprint> = {
+  'arena-1': {
+    id: 'arena-1',
+    name: 'Sandbox Arena',
+    playerSpawn: { x: 0, y: 4.5, z: 0 },
+    goalSpawn: { x: -3.0, z: -3.0 },
+    switchSpec: { id: 'switch-1', x: 2.5, z: 1.5 },
+    triggerSpec: {
+      id: 'zone-1',
+      x: -2.5,
+      z: -1.5,
+      width: 3.0,
+      height: 2.0,
+      depth: 3.0,
+    },
+    platformSpec: { id: 'platform-1', x: 0, z: -2.5 },
+    springSpec: {
+      id: 'spring-crate-1',
+      anchor: { x: 2.0, y: 5.8, z: -1.5 },
+      restLength: 2.0,
+      stiffness: 18.0,
+      damping: 1.6,
+      halfExtent: 0.5,
+    },
+    crates: [
+      { id: 'crate-1', x: 0, y: 3, z: 0, isKey: false },
+      { id: 'crate-2', x: 0.35, y: 5.5, z: 0.2, isKey: true },
+      { id: 'crate-3', x: -2, y: 0.6, z: 1, isKey: false },
+    ],
+  },
+  'courtyard-2': {
+    id: 'courtyard-2',
+    name: 'Twin Key Courtyard',
+    playerSpawn: { x: 1.5, y: 4.5, z: 3.5 },
+    goalSpawn: { x: 4.5, z: -4.0 },
+    switchSpec: { id: 'switch-2', x: -4.0, z: 2.5 },
+    triggerSpec: {
+      id: 'zone-2',
+      x: 0.0,
+      z: -3.5,
+      width: 4.0,
+      height: 2.4,
+      depth: 4.0,
+    },
+    platformSpec: { id: 'platform-2', x: 3.5, z: -1.0 },
+    springSpec: {
+      id: 'spring-crate-2',
+      anchor: { x: -3.0, y: 6.2, z: -2.0 },
+      restLength: 2.2,
+      stiffness: 20.0,
+      damping: 1.8,
+      halfExtent: 0.5,
+    },
+    crates: [
+      { id: 'crate-1', x: -1.2, y: 2.5, z: -2.8, isKey: true },
+      { id: 'crate-2', x: 1.2, y: 2.5, z: -4.0, isKey: true },
+      { id: 'crate-3', x: 0, y: 4.0, z: 0.5, isKey: false },
+    ],
+  },
+};
+
+function disposeObject3D(object: THREE.Object3D, scene: THREE.Scene): void {
+  scene.remove(object);
+  object.traverse((node) => {
+    if (node instanceof THREE.Mesh || node instanceof THREE.Line) {
+      node.geometry.dispose();
+      if (Array.isArray(node.material)) {
+        for (const mat of node.material) mat.dispose();
+      } else {
+        node.material.dispose();
+      }
+    }
+  });
 }
 
 export function createStaticFloor(
@@ -154,7 +306,7 @@ export function spawnCrate(
   mesh.receiveShadow = true;
   scene.add(mesh);
 
-  return { id, mesh, body };
+  return { id, mesh, body, isKey, halfExtent };
 }
 
 export function syncEntities(entities: PhysicsEntity[]): void {
@@ -718,4 +870,193 @@ export function updateGoalOrb(orb: GoalOrb, elapsedSec: number): void {
 
 export function packCollisionGroups(membership: number, filter: number): number {
   return ((membership & 0xffff) << 16) | (filter & 0xffff);
+}
+
+export function serializeSceneState(params: {
+  entities: PhysicsEntity[];
+  excludeCrateId: string;
+  crateCounter: number;
+  collectedCount: number;
+  switchOn: boolean;
+  player: PlayerEntity;
+  goalOrb: GoalOrb;
+}): SerializedSceneState {
+  const playerPos = params.player.body.translation();
+  const goalPos = params.goalOrb.mesh.position;
+
+  const crates: SerializedCrateState[] = params.entities
+    .filter((item) => item.id !== params.excludeCrateId)
+    .map((item) => {
+      const t = item.body.translation();
+      const r = item.body.rotation();
+      const lv = item.body.linvel();
+      const av = item.body.angvel();
+      return {
+        id: item.id,
+        isKey: item.isKey,
+        halfExtent: item.halfExtent,
+        translation: { x: t.x, y: t.y, z: t.z },
+        rotation: { x: r.x, y: r.y, z: r.z, w: r.w },
+        linvel: { x: lv.x, y: lv.y, z: lv.z },
+        angvel: { x: av.x, y: av.y, z: av.z },
+      };
+    });
+
+  return {
+    version: 1,
+    savedAt: new Date().toISOString(),
+    crateCounter: params.crateCounter,
+    collectedCount: params.collectedCount,
+    switchOn: params.switchOn,
+    player: {
+      x: playerPos.x,
+      y: playerPos.y,
+      z: playerPos.z,
+      vy: params.player.vy,
+    },
+    goal: {
+      x: goalPos.x,
+      z: goalPos.z,
+    },
+    crates,
+  };
+}
+
+export function destroyLevel(
+  world: RAPIER.World,
+  scene: THREE.Scene,
+  runtime: LevelRuntime
+): void {
+  for (const crate of runtime.crates) {
+    if (world.bodies.contains(crate.body.handle)) {
+      world.removeRigidBody(crate.body);
+    }
+    disposeObject3D(crate.mesh, scene);
+  }
+
+  if (runtime.springCrate.joint) {
+    world.removeImpulseJoint(runtime.springCrate.joint, true);
+  }
+  if (world.bodies.contains(runtime.springCrate.crate.body.handle)) {
+    world.removeRigidBody(runtime.springCrate.crate.body);
+  }
+  disposeObject3D(runtime.springCrate.line, scene);
+  disposeObject3D(runtime.springCrate.crate.mesh, scene);
+
+  if (world.bodies.contains(runtime.switchEntity.body.handle)) {
+    world.removeRigidBody(runtime.switchEntity.body);
+  }
+  disposeObject3D(runtime.switchEntity.mesh, scene);
+
+  if (world.colliders.contains(runtime.triggerZone.collider.handle)) {
+    world.removeCollider(runtime.triggerZone.collider, true);
+  }
+  disposeObject3D(runtime.triggerZone.mesh, scene);
+
+  if (world.bodies.contains(runtime.platform.body.handle)) {
+    world.removeRigidBody(runtime.platform.body);
+  }
+  disposeObject3D(runtime.platform.mesh, scene);
+}
+
+export function buildLevel(
+  world: RAPIER.World,
+  rapier: typeof RAPIER,
+  scene: THREE.Scene,
+  floorMesh: THREE.Object3D,
+  blueprint: LevelBlueprint,
+  onSwitchToggle: (isOn: boolean, crates: PhysicsEntity[]) => void
+): LevelRuntime {
+  const crates: PhysicsEntity[] = [];
+  const placementTargets: THREE.Object3D[] = [floorMesh];
+  const interactables: Interactable[] = [];
+
+  const switchEntity = createSwitch(
+    world,
+    rapier,
+    scene,
+    blueprint.switchSpec.id,
+    blueprint.switchSpec.x,
+    blueprint.switchSpec.z,
+    (isOn) => onSwitchToggle(isOn, crates)
+  );
+  placementTargets.push(switchEntity.mesh);
+  interactables.push(switchEntity);
+
+  const triggerZone = createTriggerZone(
+    world,
+    rapier,
+    scene,
+    blueprint.triggerSpec.id,
+    blueprint.triggerSpec.x,
+    blueprint.triggerSpec.z,
+    blueprint.triggerSpec.width,
+    blueprint.triggerSpec.height,
+    blueprint.triggerSpec.depth
+  );
+
+  const platform = createPlatform(
+    world,
+    rapier,
+    scene,
+    blueprint.platformSpec.id,
+    blueprint.platformSpec.x,
+    blueprint.platformSpec.z
+  );
+  placementTargets.push(platform.mesh);
+
+  const springCrate = createSpringCrate(
+    world,
+    rapier,
+    scene,
+    blueprint.springSpec.id,
+    new THREE.Vector3(
+      blueprint.springSpec.anchor.x,
+      blueprint.springSpec.anchor.y,
+      blueprint.springSpec.anchor.z
+    ),
+    blueprint.springSpec.restLength,
+    blueprint.springSpec.stiffness,
+    blueprint.springSpec.damping,
+    blueprint.springSpec.halfExtent
+  );
+
+  const registerCrate = (crate: PhysicsEntity): void => {
+    crates.push(crate);
+    placementTargets.push(crate.mesh);
+    interactables.push({
+      id: crate.id,
+      mesh: crate.mesh,
+      setHighlighted: (highlighted) => setEntityHighlighted(crate, highlighted),
+      onInteract: () => pushEntity(crate, 1.5, 5.0, -1.0),
+    });
+  };
+
+  registerCrate(springCrate.crate);
+
+  for (const spec of blueprint.crates) {
+    const crate = spawnCrate(
+      world,
+      rapier,
+      scene,
+      spec.id,
+      spec.x,
+      spec.y,
+      spec.z,
+      spec.halfExtent ?? blueprint.springSpec.halfExtent,
+      spec.isKey ?? false
+    );
+    registerCrate(crate);
+  }
+
+  return {
+    blueprint,
+    switchEntity,
+    triggerZone,
+    platform,
+    springCrate,
+    crates,
+    placementTargets,
+    interactables,
+  };
 }
